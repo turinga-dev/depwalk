@@ -62,7 +62,7 @@ With a `[[code]]` entry in `depwalk.toml`, depwalk also reads source files. It w
 
 **Database.** With a `[sql]` section, each table is a node and each file of queries is a file that uses the tables it names. The tables are those the migrations leave: `CREATE TABLE`, `DROP TABLE` and `ALTER TABLE … RENAME TO` are applied in file-name order. A query file uses a table when the table's name follows `FROM`, `JOIN`, `INTO` or `UPDATE`; a name that is no known table, such as a subquery's, makes no edge. Code generated from a query file (by sqlc, for example) joins it through its header comment, so a change to a table reaches its queries, the generated code and everything that imports it. SQL written inside strings of other languages is not read.
 
-**Specifications.** With a `[cite]` section, each entry a specification defines, such as a requirement or a screen, is a node named by its id, and each document is a node. A file that mentions an entry's id gets an edge to it: a document, a source file of any configured language (a Go file stands for its package), or an open task. Generated code is skipped, because its source carries the mention. `depwalk impact R-12` then lists what mentions the entry, and `impact` on a file lists the entries it mentions. A mention is a weaker edge than an import: it says the two belong together, so it is followed one step and no further. An id that is mentioned but defined nowhere is a warning.
+**Specifications.** With a `[cite]` section, each entry a specification defines, such as a requirement or a screen, is a node named by its id, and each document is a node. A file that mentions an entry's id gets an edge to it: a document, a source file of any configured language (a Go file stands for its package), or an open task. Generated code is skipped, because its source carries the mention. `depwalk impact R-12` then lists what mentions the entry, and `impact` on a file lists the entries it mentions. A mention is a weaker edge than an import: it says the two belong together, so it is followed one step and no further. An id that is mentioned but defined nowhere is a warning; a file that writes made-up ids on purpose, such as a test of the ids, goes in `ignore`.
 
 **Lookup by name.** `depwalk impact PlaceOrder` finds the proto file that declares that call. A service name, or `Service.Call`, works too, and so does a table's name: `depwalk impact orders`.
 
@@ -160,6 +160,7 @@ migration_stop = '^--\s*\+goose\s+Down'
 [cite]
 documents = ["docs"]          # every .md file under these is a document
 exclude = ["archive"]         # directory names under them that are not read
+ignore = []                   # files and directories whose mentions are not read
 
 [[cite.kind]]                 # one per kind of entry
 name = "requirement"

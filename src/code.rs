@@ -1013,8 +1013,18 @@ fn scan_cites(
         return Ok(());
     }
 
+    let ignored: Vec<String> = config.ignore.iter().map(|p| clean_path(p)).collect();
+    let is_ignored = |path: &str| {
+        ignored.iter().any(|skip| {
+            path.strip_prefix(skip.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    };
     let mut undefined: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for (&path, source) in sources {
+        if is_ignored(path) {
+            continue;
+        }
         let node = if path.ends_with(".go") {
             parent(path)
         } else {
