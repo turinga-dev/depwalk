@@ -24,6 +24,8 @@ pub struct Config {
     pub generated: Generated,
     #[serde(default)]
     pub sql: Sql,
+    #[serde(default)]
+    pub cite: Cite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -36,6 +38,9 @@ pub enum Language {
     /// Set by depwalk for the `[sql]` directories; not a value for `[[code]]`.
     #[serde(skip)]
     Sql,
+    /// Set by depwalk for the `[cite]` documents; not a value for `[[code]]`.
+    #[serde(skip)]
+    Markdown,
 }
 
 /// Code whose imports become edges.
@@ -277,4 +282,43 @@ impl Default for Sql {
             migration_stop: default_migration_stop(),
         }
     }
+}
+
+/// Entries of the project's specifications, such as requirements and screens, and where
+/// they are mentioned.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cite {
+    /// Directories whose `.md` files, at any depth, are documents: each is a node.
+    #[serde(default)]
+    pub documents: Vec<String>,
+    /// Directory names under `documents` that are not read.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// One per kind of entry.
+    #[serde(default)]
+    pub kind: Vec<CiteKind>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CiteKind {
+    /// What an entry of this kind is called, such as `requirement`.
+    pub name: String,
+    /// The documents that define the entries. Each must be under `cite.documents`.
+    pub defined_in: Vec<String>,
+    /// Matched on each line of those documents: group 1 is the entry's id, and group 2,
+    /// when there is one, its title.
+    pub definition: String,
+    /// What a mention of an entry looks like in a document, in code or in a task. The
+    /// mention is group 1 when the pattern has a group, and the whole match otherwise.
+    pub mention: String,
+    /// Whether a mention of an id that no document defines is a warning. Turn it off for
+    /// a kind whose ids look like something else the project writes, such as ticket numbers.
+    #[serde(default = "yes")]
+    pub warn_undefined: bool,
+}
+
+fn yes() -> bool {
+    true
 }

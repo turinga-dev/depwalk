@@ -121,6 +121,50 @@ fn task_lines(out: &mut String, g: &Graph, title: &str, tasks: &[usize], all: bo
     }
 }
 
+/// The code and documents that mention what was asked about, counted by package.
+fn cited_by_lines(out: &mut String, g: &Graph, cited_by: &[usize], all: bool) {
+    if cited_by.is_empty() {
+        return;
+    }
+    let mut groups: BTreeMap<(String, bool), usize> = BTreeMap::new();
+    for &node in cited_by {
+        *groups.entry(g.group_of(node)).or_default() += 1;
+    }
+    let mut groups: Vec<((String, bool), usize)> = groups.into_iter().collect();
+    groups.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let _ = writeln!(
+        out,
+        "mentioned by {} files and packages, in {} packages:",
+        cited_by.len(),
+        groups.len()
+    );
+    let shown = if all {
+        groups.len()
+    } else {
+        USERS_SHOWN.min(groups.len())
+    };
+    for ((id, one_node), total) in &groups[..shown] {
+        let _ = if *one_node {
+            writeln!(out, "  {id}")
+        } else {
+            writeln!(out, "  {id}  {total} files")
+        };
+    }
+    if shown < groups.len() {
+        let _ = writeln!(
+            out,
+            "  and {} more packages (--all lists them)",
+            groups.len() - shown
+        );
+    }
+    if all {
+        out.push_str("every file and package that mentions it:\n");
+        for &node in cited_by {
+            let _ = writeln!(out, "  {}", g.nodes[node].id);
+        }
+    }
+}
+
 /// `path` is what the caller asked about, which may be a directory that is no node itself.
 pub fn impact_text(g: &Graph, path: &str, impact: &Impact, all: bool) -> String {
     let mut out = match impact.targets[..] {
@@ -128,7 +172,16 @@ pub fn impact_text(g: &Graph, path: &str, impact: &Impact, all: bool) -> String 
         _ => format!("{path} ({} files and packages)\n", impact.targets.len()),
     };
     let users = impact.direct.len() + impact.indirect.len();
-    if users == 0 {
+    // A specification entry is mentioned, never imported.
+    let entries_only = impact
+        .targets
+        .iter()
+        .all(|&t| g.nodes[t].kind == Kind::Spec);
+    if users == 0 && entries_only {
+        if impact.cited_by.is_empty() {
+            out.push_str("no code or document mentions it\n");
+        }
+    } else if users == 0 {
         out.push_str("no code outside it imports it\n");
     } else {
         // Counted by package, so a package with hundreds of files is one line.
@@ -177,6 +230,32 @@ pub fn impact_text(g: &Graph, path: &str, impact: &Impact, all: bool) -> String 
             }
         }
     }
+    cited_by_lines(&mut out, g, &impact.cited_by, all);
+    if !impact.cites.is_empty() {
+        let shown = if all {
+            impact.cites.len()
+        } else {
+            USERS_SHOWN.min(impact.cites.len())
+        };
+        out.push_str("mentions:\n");
+        for &entry in &impact.cites[..shown] {
+            let _ = writeln!(out, "  {} ({})", g.nodes[entry].id, g.nodes[entry].title);
+        }
+        if shown < impact.cites.len() {
+            let _ = writeln!(
+                out,
+                "  and {} more (--all lists them)",
+                impact.cites.len() - shown
+            );
+        }
+    }
+    task_lines(
+        &mut out,
+        g,
+        "open tasks that mention it:",
+        &impact.tasks_citing,
+        all,
+    );
     task_lines(
         &mut out,
         g,
@@ -191,7 +270,10 @@ pub fn impact_text(g: &Graph, path: &str, impact: &Impact, all: bool) -> String 
         &impact.tasks_on_users,
         all,
     );
-    if impact.tasks_on_targets.is_empty() && impact.tasks_on_users.is_empty() {
+    let no_task = impact.tasks_on_targets.is_empty()
+        && impact.tasks_on_users.is_empty()
+        && impact.tasks_citing.is_empty();
+    if no_task {
         out.push_str("no open task names it or the code using it\n");
     }
     out
@@ -206,6 +288,9 @@ pub fn impact_json(g: &Graph, path: &str, impact: &Impact) -> Value {
         "indirect": ids(g, &impact.indirect),
         "tasks_on_targets": tasks(&impact.tasks_on_targets),
         "tasks_on_users": tasks(&impact.tasks_on_users),
+        "mentioned_by": ids(g, &impact.cited_by),
+        "tasks_mentioning": tasks(&impact.tasks_citing),
+        "mentions": ids(g, &impact.cites),
     })
 }
 

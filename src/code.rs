@@ -9,9 +9,9 @@
 //!   is a file node. An `import`, `export` or `part` of a file in the checkout is an edge
 //!   between files.
 
-use crate::config::{Code, Config, Language, Sql};
+use crate::config::{Cite, Code, Config, Language, Sql};
 use crate::graph::{
-    clean_path, CodeStage, Kind, Node, DART_FILE, DART_PACKAGE, GO_PACKAGE, PROTO_FILE,
+    clean_path, CodeStage, Kind, Node, DART_FILE, DART_PACKAGE, DOCUMENT, GO_PACKAGE, PROTO_FILE,
     SQL_QUERY_FILE, TABLE,
 };
 use regex::Regex;
@@ -89,6 +89,7 @@ fn wanted(language: Language, name: &str) -> bool {
         Language::Dart => name.ends_with(".dart") || name == "pubspec.yaml",
         Language::Proto => name.ends_with(".proto"),
         Language::Sql => name.ends_with(".sql"),
+        Language::Markdown => name.ends_with(".md"),
     }
 }
 
@@ -155,7 +156,7 @@ pub fn fingerprint(config: &Config, root: &Path) -> Result<Option<String>, Strin
     fnv64(&mut hash, env!("CARGO_PKG_VERSION").as_bytes());
     fnv64(
         &mut hash,
-        format!("{:?}{:?}", config.generated, config.sql).as_bytes(),
+        format!("{:?}{:?}{:?}", config.generated, config.sql, config.cite).as_bytes(),
     );
     for entry in &entries {
         fnv64(&mut hash, format!("{entry:?}").as_bytes());
@@ -173,7 +174,11 @@ struct Found {
     nodes: BTreeMap<String, Node>,
     /// By id, so the edges survive the sort that numbers the nodes.
     imports: BTreeSet<(String, String)>,
+    /// `(node, specification entry)`: the node mentions the entry.
+    cites: BTreeSet<(String, String)>,
     missing: Vec<String>,
+    /// Mentions of entries that no document defines, one line per id.
+    undefined: Vec<String>,
     /// `(node, directory of the file, path its header names)`, joined to a node once every
     /// entry is read, since the source may be read after the file generated from it.
     made_from: Vec<(String, String, String)>,
@@ -210,7 +215,7 @@ impl Found {
 }
 
 /// Everything to walk: the `[[code]]` entries, then the SQL directories as entries of
-/// their own.
+/// their own, then the documents.
 fn entries(config: &Config) -> Vec<Code> {
     let sql = config.sql.migrations.iter().chain(&config.sql.queries);
     let sql = sql.map(|path| Code {
@@ -218,7 +223,18 @@ fn entries(config: &Config) -> Vec<Code> {
         path: path.clone(),
         exclude: Vec::new(),
     });
-    config.code.iter().cloned().chain(sql).collect()
+    let documents = config.cite.documents.iter().map(|path| Code {
+        language: Language::Markdown,
+        path: path.clone(),
+        exclude: config.cite.exclude.clone(),
+    });
+    config
+        .code
+        .iter()
+        .cloned()
+        .chain(sql)
+        .chain(documents)
+        .collect()
 }
 
 fn read(source: &Source) -> Result<String, String> {
@@ -233,18 +249,27 @@ pub fn scan(config: &Config, root: &Path) -> Result<Option<CodeStage>, String> {
     };
     let headers = Headers::new(config)?;
     let mut found = Found::default();
-    let mut sql: BTreeMap<String, Source> = BTreeMap::new();
-    for entry in &entries(config) {
-        let sources = sources(entry, root)?;
+    let entries = entries(config);
+    let mut read_by = Vec::new();
+    for entry in &entries {
+        read_by.push((entry, sources(entry, root)?));
+    }
+    // By path, since two entries may hold the same file: a migration directory may sit
+    // inside a query directory.
+    let mut sql: BTreeMap<&str, &Source> = BTreeMap::new();
+    let mut every: BTreeMap<&str, &Source> = BTreeMap::new();
+    for (entry, sources) in &read_by {
         match entry.language {
-            Language::Go => scan_go(entry, &sources, &headers, &mut found)?,
-            Language::Dart => scan_dart(&sources, &headers, &mut found)?,
-            Language::Proto => scan_proto(entry, &sources, &mut found)?,
-            // Read together below: a migration directory may sit inside a query directory.
-            Language::Sql => sql.extend(sources.into_iter().map(|s| (s.path.clone(), s))),
+            Language::Go => scan_go(entry, sources, &headers, &mut found)?,
+            Language::Dart => scan_dart(sources, &headers, &mut found)?,
+            Language::Proto => scan_proto(entry, sources, &mut found)?,
+            Language::Sql => sql.extend(sources.iter().map(|s| (s.path.as_str(), s))),
+            Language::Markdown => {}
         }
+        every.extend(sources.iter().map(|s| (s.path.as_str(), s)));
     }
     scan_sql(&config.sql, sql.into_values().collect(), &mut found)?;
+    scan_cites(&config.cite, &every, &headers, &mut found)?;
     // A header naming a file outside the checkout, such as a library's proto, joins nothing.
     for (node, dir, named) in std::mem::take(&mut found.made_from) {
         let source = headers
@@ -258,11 +283,13 @@ pub fn scan(config: &Config, root: &Path) -> Result<Option<CodeStage>, String> {
 
     let nodes: Vec<Node> = found.nodes.into_values().collect();
     let position = |id: &str| nodes.binary_search_by(|n| n.id.as_str().cmp(id)).ok();
-    let imports = found
-        .imports
-        .iter()
-        .filter_map(|(from, to)| Some((position(from)? as u32, position(to)? as u32)))
-        .collect();
+    let numbered = |edges: &BTreeSet<(String, String)>| {
+        edges
+            .iter()
+            .filter_map(|(from, to)| Some((position(from)? as u32, position(to)? as u32)))
+            .collect()
+    };
+    let (imports, cites) = (numbered(&found.imports), numbered(&found.cites));
     let mut warnings: Vec<String> = found.missing.iter().take(MISSING_SHOWN).cloned().collect();
     if found.missing.len() > MISSING_SHOWN {
         warnings.push(format!(
@@ -270,10 +297,18 @@ pub fn scan(config: &Config, root: &Path) -> Result<Option<CodeStage>, String> {
             found.missing.len() - MISSING_SHOWN
         ));
     }
+    warnings.extend(found.undefined.iter().take(MISSING_SHOWN).cloned());
+    if found.undefined.len() > MISSING_SHOWN {
+        warnings.push(format!(
+            "and {} more ids that are mentioned but defined nowhere",
+            found.undefined.len() - MISSING_SHOWN
+        ));
+    }
     Ok(Some(CodeStage {
         fingerprint,
         nodes,
         imports,
+        cites,
         warnings,
     }))
 }
@@ -894,7 +929,7 @@ pub fn tables_used(source: &str, known: &BTreeMap<String, String>) -> BTreeSet<S
 
 /// Tables from the migrations, then a node for each file of queries with an edge to every
 /// table it uses.
-fn scan_sql(config: &Sql, sources: Vec<Source>, found: &mut Found) -> Result<(), String> {
+fn scan_sql(config: &Sql, sources: Vec<&Source>, found: &mut Found) -> Result<(), String> {
     if sources.is_empty() {
         return Ok(());
     }
@@ -930,6 +965,97 @@ fn scan_sql(config: &Sql, sources: Vec<Source>, found: &mut Found) -> Result<(),
         for table in tables_used(&read(file)?, &tables) {
             found.import(&file.path, &format!("table:{table}"));
         }
+    }
+    Ok(())
+}
+
+/// Each entry the specifications define is a node, each document is a node, and a file
+/// that mentions an entry gets an edge to it. A Go file stands for its package. Generated
+/// code is skipped: its source carries the mention.
+fn scan_cites(
+    config: &Cite,
+    sources: &BTreeMap<&str, &Source>,
+    headers: &Headers,
+    found: &mut Found,
+) -> Result<(), String> {
+    for path in sources.keys().filter(|p| p.ends_with(".md")) {
+        found.node(path, Kind::File, DOCUMENT);
+    }
+    // Entry id to the document that defines it.
+    let mut defined: BTreeMap<String, String> = BTreeMap::new();
+    let mut mentions = Vec::new();
+    for kind in &config.kind {
+        let pattern = |text: &str, what: &str| {
+            Regex::new(text).map_err(|e| format!("cite.kind {}: {what}: {e}", kind.name))
+        };
+        let definition = pattern(&format!("(?m){}", kind.definition), "definition")?;
+        mentions.push((pattern(&kind.mention, "mention")?, kind.warn_undefined));
+        for file in &kind.defined_in {
+            let path = clean_path(file);
+            let source = sources.get(path.as_str()).ok_or(format!(
+                "cite.kind {}: {path} is no document under cite.documents",
+                kind.name
+            ))?;
+            for entry in definition.captures_iter(&read(source)?) {
+                let Some(id) = entry.get(1) else { continue };
+                let title = match entry.get(2) {
+                    Some(title) => format!("{}: {}", kind.name, title.as_str().trim()),
+                    None => kind.name.clone(),
+                };
+                found.node(id.as_str(), Kind::Spec, &title);
+                defined
+                    .entry(id.as_str().to_string())
+                    .or_insert_with(|| path.clone());
+            }
+        }
+    }
+    if mentions.is_empty() {
+        return Ok(());
+    }
+
+    let mut undefined: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for (&path, source) in sources {
+        let node = if path.ends_with(".go") {
+            parent(path)
+        } else {
+            path
+        };
+        if !found.nodes.contains_key(node) {
+            continue;
+        }
+        let text = read(source)?;
+        if headers.source_of(&text).is_some() {
+            continue;
+        }
+        for (mention, warn_undefined) in &mentions {
+            for id in mention
+                .captures_iter(&text)
+                .filter_map(|m| m.get(1).or(m.get(0)))
+            {
+                match defined.get(id.as_str()) {
+                    // The line that defines an entry does not mention it.
+                    Some(home) if home == path => {}
+                    Some(_) => {
+                        found
+                            .cites
+                            .insert((node.to_string(), id.as_str().to_string()));
+                    }
+                    None if !warn_undefined => {}
+                    None => undefined
+                        .entry(id.as_str().to_string())
+                        .or_default()
+                        .push(path),
+                }
+            }
+        }
+    }
+    for (id, mut files) in undefined {
+        files.dedup();
+        found.undefined.push(format!(
+            "{id} is mentioned in {} files, first in {}, but no document defines it",
+            files.len(),
+            files[0]
+        ));
     }
     Ok(())
 }

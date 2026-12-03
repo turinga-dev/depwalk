@@ -208,6 +208,13 @@ pub struct Impact {
     pub tasks_on_targets: Vec<usize>,
     /// Open tasks that say they may change code that uses a target, and no target itself.
     pub tasks_on_users: Vec<usize>,
+    /// Code and documents that mention a target. One step only: a mention says the two
+    /// belong together, so what uses the code that mentions it is not followed.
+    pub cited_by: Vec<usize>,
+    /// Open tasks that mention a target.
+    pub tasks_citing: Vec<usize>,
+    /// The specification entries the targets mention.
+    pub cites: Vec<usize>,
 }
 
 pub fn impact(g: &Graph, targets: &[usize]) -> Impact {
@@ -248,11 +255,34 @@ pub fn impact(g: &Graph, targets: &[usize]) -> Impact {
     let tasks_on_targets = open_tasks(&mut targets.iter().copied());
     let mut tasks_on_users = open_tasks(&mut direct.iter().chain(&indirect).copied());
     tasks_on_users.retain(|t| !tasks_on_targets.contains(t));
+
+    let is_target = |n: &usize| targets.contains(n);
+    let neighbours = |edges: &[Vec<usize>]| {
+        let mut all: Vec<usize> = targets
+            .iter()
+            .flat_map(|&t| edges[t].iter().copied())
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        all.retain(|n| !is_target(n));
+        all
+    };
+    let (tasks_citing, cited_by): (Vec<usize>, Vec<usize>) = neighbours(&g.cited_by)
+        .into_iter()
+        .partition(|&n| g.nodes[n].kind == Kind::Task);
+    let tasks_citing = tasks_citing
+        .into_iter()
+        .filter(|&t| g.nodes[t].open)
+        .collect();
+    let cites = neighbours(&g.cites);
     Impact {
         targets: targets.to_vec(),
         direct,
         indirect,
         tasks_on_targets,
         tasks_on_users,
+        cited_by,
+        tasks_citing,
+        cites,
     }
 }
