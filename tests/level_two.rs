@@ -555,6 +555,16 @@ fn specification_entries_are_nodes_with_their_titles() {
         "warn_undefined = false\nmention = '\\bF-",
     );
     assert!(product_graph(&project, &quiet).warnings.is_empty());
+
+    let ignoring = PRODUCT_CONFIG.replace("[cite]\n", "[cite]\nignore = [\"docs/notes.md\"]\n");
+    let g = product_graph(&project, &ignoring);
+    assert!(g.warnings.is_empty(), "{:?}", g.warnings);
+    let cancel = query::impact(&g, &g.code_at("F-C-02"));
+    assert!(
+        cancel.cited_by.is_empty(),
+        "an ignored file mentions nothing"
+    );
+    assert_eq!(g.code_at("docs/notes.md").len(), 1, "it is still a node");
 }
 
 #[test]

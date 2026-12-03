@@ -295,6 +295,10 @@ pub struct Cite {
     /// Directory names under `documents` that are not read.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Files, and directories with everything under them, whose mentions are not read: a
+    /// test of the ids themselves, for example, writes ids that no document defines.
+    #[serde(default)]
+    pub ignore: Vec<String>,
     /// One per kind of entry.
     #[serde(default)]
     pub kind: Vec<CiteKind>,
