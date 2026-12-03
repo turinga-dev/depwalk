@@ -1,0 +1,197 @@
+//! Questions answered on an in-memory graph. Nothing here reads a file or a network.
+//!
+//! Only open nodes hold work back, so every walk stops at a closed task.
+
+use crate::graph::{Graph, Kind};
+use std::collections::BTreeMap;
+
+/// One line of a dependency tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeLine {
+    pub depth: usize,
+    pub node: usize,
+    /// The node's own dependencies were listed earlier in the tree and are not repeated.
+    pub seen: bool,
+}
+
+fn open_waits(g: &Graph, node: usize) -> impl Iterator<Item = usize> + '_ {
+    g.waits_on[node]
+        .iter()
+        .copied()
+        .filter(|&d| g.nodes[d].open)
+}
+
+/// Everything `start` waits on, as a tree in the order the source names it.
+pub fn deps_tree(g: &Graph, start: usize) -> Vec<TreeLine> {
+    let mut lines = Vec::new();
+    let mut expanded = vec![false; g.nodes.len()];
+    expanded[start] = true;
+    // Depth-first with an explicit stack, so a long chain cannot overflow the call stack.
+    let mut stack: Vec<(usize, usize)> = open_waits(g, start).map(|d| (1, d)).collect();
+    stack.reverse();
+    while let Some((depth, node)) = stack.pop() {
+        let seen = expanded[node];
+        lines.push(TreeLine { depth, node, seen });
+        if seen {
+            continue;
+        }
+        expanded[node] = true;
+        let at = stack.len();
+        stack.extend(open_waits(g, node).map(|d| (depth + 1, d)));
+        stack[at..].reverse();
+    }
+    lines
+}
+
+/// The ends of the chains under `start`: open nodes that wait on nothing themselves.
+/// An external node here is the root cause; a task here is work that can start now.
+pub fn roots(g: &Graph, start: usize) -> Vec<usize> {
+    let mut found: Vec<usize> = closure(g, start, Direction::WaitsOn)
+        .into_iter()
+        .filter(|&n| open_waits(g, n).next().is_none())
+        .collect();
+    found.sort_by_key(|&n| (g.nodes[n].kind != Kind::External, n));
+    found
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    WaitsOn,
+    WaitedBy,
+}
+
+/// Every open node reachable from `start`, without `start` itself, nearest first.
+fn closure(g: &Graph, start: usize, direction: Direction) -> Vec<usize> {
+    let mut seen = vec![false; g.nodes.len()];
+    seen[start] = true;
+    let mut order = Vec::new();
+    let mut queue = std::collections::VecDeque::from([start]);
+    while let Some(node) = queue.pop_front() {
+        let next = match direction {
+            Direction::WaitsOn => &g.waits_on[node],
+            Direction::WaitedBy => &g.waited_by[node],
+        };
+        for &n in next {
+            if g.nodes[n].open && !seen[n] {
+                seen[n] = true;
+                order.push(n);
+                queue.push_back(n);
+            }
+        }
+    }
+    order
+}
+
+/// The open tasks that wait on `start`: those that name it, then those further down.
+pub struct Blocked {
+    pub direct: Vec<usize>,
+    pub indirect: Vec<usize>,
+}
+
+pub fn blocks(g: &Graph, start: usize) -> Blocked {
+    let is_direct = |n: &usize| g.waited_by[start].contains(n);
+    let (mut direct, mut indirect): (Vec<usize>, Vec<usize>) =
+        closure(g, start, Direction::WaitedBy)
+            .into_iter()
+            .partition(is_direct);
+    direct.sort_unstable();
+    indirect.sort_unstable();
+    Blocked { direct, indirect }
+}
+
+/// Where one owner's open tasks stand.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnerStats {
+    pub open: usize,
+    /// Waits on nothing: can start now.
+    pub ready: usize,
+    /// Names an external dependency itself.
+    pub held: usize,
+    /// Not held itself, but something it waits on is.
+    pub behind_hold: usize,
+    /// Waits only on other open tasks.
+    pub behind_work: usize,
+}
+
+/// An external dependency and the open tasks it holds up.
+#[derive(Clone, Debug)]
+pub struct Blocker {
+    pub node: usize,
+    /// The tasks that name it.
+    pub held: Vec<usize>,
+    /// Every open task behind it, the held ones included.
+    pub total: usize,
+    pub by_owner: BTreeMap<String, usize>,
+}
+
+pub struct Blockers {
+    pub owners: BTreeMap<String, OwnerStats>,
+    /// Most tasks held up first.
+    pub blockers: Vec<Blocker>,
+}
+
+pub const NO_OWNER: &str = "no owner";
+
+fn owner_of(g: &Graph, node: usize) -> String {
+    g.nodes[node]
+        .owner
+        .clone()
+        .unwrap_or_else(|| NO_OWNER.to_string())
+}
+
+/// `owner` narrows the blocker counts to one owner's tasks; the owner table is unchanged.
+pub fn blockers(g: &Graph, owner: Option<&str>) -> Blockers {
+    let mut owners: BTreeMap<String, OwnerStats> = BTreeMap::new();
+    for (i, node) in g.nodes.iter().enumerate() {
+        if node.kind != Kind::Task || !node.open {
+            continue;
+        }
+        let stats = owners.entry(owner_of(g, i)).or_default();
+        stats.open += 1;
+        let is_external = |&n: &usize| g.nodes[n].kind == Kind::External;
+        if open_waits(g, i).next().is_none() {
+            stats.ready += 1;
+        } else if open_waits(g, i).any(|n| is_external(&n)) {
+            stats.held += 1;
+        } else if closure(g, i, Direction::WaitsOn).iter().any(is_external) {
+            stats.behind_hold += 1;
+        } else {
+            stats.behind_work += 1;
+        }
+    }
+
+    let mut list = Vec::new();
+    for (i, node) in g.nodes.iter().enumerate() {
+        if node.kind != Kind::External {
+            continue;
+        }
+        let behind: Vec<usize> = closure(g, i, Direction::WaitedBy)
+            .into_iter()
+            .filter(|&n| owner.is_none_or(|o| owner_of(g, n) == o))
+            .collect();
+        if behind.is_empty() {
+            continue;
+        }
+        let mut by_owner = BTreeMap::new();
+        for &n in &behind {
+            *by_owner.entry(owner_of(g, n)).or_insert(0) += 1;
+        }
+        let mut held: Vec<usize> = g.waited_by[i]
+            .iter()
+            .copied()
+            .filter(|&n| g.nodes[n].open)
+            .collect();
+        held.sort_unstable();
+        list.push(Blocker {
+            node: i,
+            held,
+            total: behind.len(),
+            by_owner,
+        });
+    }
+    list.sort_by(|a, b| b.total.cmp(&a.total).then(a.node.cmp(&b.node)));
+    Blockers {
+        owners,
+        blockers: list,
+    }
+}

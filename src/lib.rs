@@ -1,0 +1,16 @@
+//! depwalk builds a dependency graph from sources a project already has and answers
+//! questions about it from memory.
+//!
+//! The crate is split so that the query code never knows where a graph came from:
+//! - [`graph`] holds the snapshot format and the in-memory graph;
+//! - [`query`] answers questions on an in-memory graph;
+//! - [`config`] and [`reader`] turn a project's sources into a snapshot;
+//! - [`render`] prints answers as text or JSON.
+//!
+//! A long-running server can later hold a [`graph::Graph`] and call [`query`] directly.
+
+pub mod config;
+pub mod graph;
+pub mod query;
+pub mod reader;
+pub mod render;

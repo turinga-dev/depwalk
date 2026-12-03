@@ -1,0 +1,270 @@
+//! Answers as short text for people and agents, or as JSON for programs.
+
+use crate::graph::{Graph, Kind};
+use crate::query::{self, Blocked, Blockers, TreeLine};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+const TITLE_WIDTH: usize = 90;
+
+/// `[text](url)` becomes `text`: the address costs characters and says nothing in a list.
+fn without_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        let link = after.find("](").and_then(|mid| {
+            after[mid + 2..]
+                .find(')')
+                .map(|end| (&after[..mid], mid + 2 + end + 1))
+        });
+        match link {
+            Some((label, used)) if !label.contains('[') => {
+                out.push_str(&rest[..open]);
+                out.push_str(label);
+                rest = &after[used..];
+            }
+            _ => {
+                out.push_str(&rest[..=open]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn clip(text: &str) -> String {
+    let text = &without_links(text);
+    if text.chars().count() <= TITLE_WIDTH {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(TITLE_WIDTH - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// `#12 claude | Title` for a task, `hold:key | text` for an external dependency.
+fn label(g: &Graph, node: usize) -> String {
+    let n = &g.nodes[node];
+    match (&n.kind, &n.owner) {
+        (Kind::Task, Some(owner)) => format!("{} {owner} | {}", n.id, clip(&n.title)),
+        _ => format!("{} | {}", n.id, clip(&n.title)),
+    }
+}
+
+fn node_json(g: &Graph, node: usize) -> Value {
+    let n = &g.nodes[node];
+    json!({ "id": n.id, "kind": n.kind, "title": n.title, "open": n.open, "owner": n.owner })
+}
+
+fn ids(g: &Graph, nodes: &[usize]) -> Vec<String> {
+    nodes.iter().map(|&n| g.nodes[n].id.clone()).collect()
+}
+
+fn owners_text(by_owner: &BTreeMap<String, usize>) -> String {
+    by_owner
+        .iter()
+        .map(|(owner, count)| format!("{owner} {count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// One line saying what the answer was read from, so a stale or partial graph is visible.
+pub fn footer(g: &Graph, now: u64) -> String {
+    let open = g
+        .nodes
+        .iter()
+        .filter(|n| n.kind == Kind::Task && n.open)
+        .count();
+    let minutes = now.saturating_sub(g.built_at) / 60;
+    let mut line = format!(
+        "graph: {} tasks ({open} open), {} external, built {minutes} min ago",
+        g.count(Kind::Task),
+        g.count(Kind::External)
+    );
+    if !g.warnings.is_empty() {
+        let _ = write!(
+            line,
+            ", {} warnings (run `depwalk build` to see them)",
+            g.warnings.len()
+        );
+    }
+    line
+}
+
+pub fn deps_text(g: &Graph, start: usize, tree: &[TreeLine], roots: &[usize]) -> String {
+    let mut out = format!("{}\n", label(g, start));
+    if !g.nodes[start].open {
+        out.push_str("closed: it waits on nothing\n");
+        return out;
+    }
+    if tree.is_empty() {
+        out.push_str("waits on nothing open: it can start now\n");
+        return out;
+    }
+    out.push_str("waits on:\n");
+    for line in tree {
+        // A node met again is named by its id alone: its title and chain are already above.
+        let indent = "  ".repeat(line.depth);
+        if line.seen {
+            let _ = writeln!(out, "{indent}{} (listed above)", g.nodes[line.node].id);
+        } else {
+            let _ = writeln!(out, "{indent}{}", label(g, line.node));
+        }
+    }
+    let (external, ready): (Vec<usize>, Vec<usize>) = roots
+        .iter()
+        .partition(|&&n| g.nodes[n].kind == Kind::External);
+    if !external.is_empty() {
+        out.push_str("root causes outside the project:\n");
+        for n in external {
+            let _ = writeln!(out, "  {}", label(g, n));
+        }
+    }
+    if !ready.is_empty() {
+        out.push_str("tasks in the chain that can start now:\n");
+        for n in ready {
+            let _ = writeln!(out, "  {}", label(g, n));
+        }
+    }
+    out
+}
+
+pub fn deps_json(g: &Graph, start: usize, tree: &[TreeLine], roots: &[usize]) -> Value {
+    let tree: Vec<Value> = tree
+        .iter()
+        .map(|l| json!({ "depth": l.depth, "id": g.nodes[l.node].id, "listed_above": l.seen }))
+        .collect();
+    json!({
+        "node": node_json(g, start),
+        "waits_on": tree,
+        "roots": roots.iter().map(|&n| node_json(g, n)).collect::<Vec<_>>(),
+    })
+}
+
+pub fn blocks_text(g: &Graph, start: usize, blocked: &Blocked) -> String {
+    let mut out = format!("{}\n", label(g, start));
+    let total = blocked.direct.len() + blocked.indirect.len();
+    if total == 0 {
+        out.push_str("no open task waits on it\n");
+        return out;
+    }
+    let mut by_owner = BTreeMap::new();
+    for &n in blocked.direct.iter().chain(&blocked.indirect) {
+        let owner = g.nodes[n]
+            .owner
+            .clone()
+            .unwrap_or_else(|| query::NO_OWNER.to_string());
+        *by_owner.entry(owner).or_insert(0) += 1;
+    }
+    let _ = writeln!(
+        out,
+        "holds up {total} open tasks ({})",
+        owners_text(&by_owner)
+    );
+    for (title, nodes) in [
+        ("directly:", &blocked.direct),
+        ("further down:", &blocked.indirect),
+    ] {
+        if nodes.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "{title}");
+        for &n in nodes {
+            let _ = writeln!(out, "  {}", label(g, n));
+        }
+    }
+    out
+}
+
+pub fn blocks_json(g: &Graph, start: usize, blocked: &Blocked) -> Value {
+    json!({
+        "node": node_json(g, start),
+        "direct": blocked.direct.iter().map(|&n| node_json(g, n)).collect::<Vec<_>>(),
+        "indirect": blocked.indirect.iter().map(|&n| node_json(g, n)).collect::<Vec<_>>(),
+    })
+}
+
+/// How many blockers the text answer lists unless the caller asks for all of them.
+pub const BLOCKERS_SHOWN: usize = 10;
+
+pub fn blockers_text(g: &Graph, report: &Blockers, all: bool) -> String {
+    let mut out = String::new();
+    let width = report
+        .owners
+        .keys()
+        .map(|o| o.len())
+        .max()
+        .unwrap_or(5)
+        .max(5);
+    let _ = writeln!(
+        out,
+        "{:width$}  open  ready  held  behind a hold  behind open work",
+        "owner"
+    );
+    for (owner, s) in &report.owners {
+        let _ = writeln!(
+            out,
+            "{owner:width$}  {:4}  {:5}  {:4}  {:13}  {:16}",
+            s.open, s.ready, s.held, s.behind_hold, s.behind_work
+        );
+    }
+    if report.blockers.is_empty() {
+        out.push_str("no external dependency holds up an open task\n");
+        return out;
+    }
+    out.push_str("external dependencies, most open tasks held up first:\n");
+    let shown = if all {
+        report.blockers.len()
+    } else {
+        BLOCKERS_SHOWN.min(report.blockers.len())
+    };
+    for b in &report.blockers[..shown] {
+        let _ = writeln!(
+            out,
+            "{:4}  {}\n      {}; named by {}",
+            b.total,
+            label(g, b.node),
+            owners_text(&b.by_owner),
+            ids(g, &b.held).join(", ")
+        );
+    }
+    let rest = &report.blockers[shown..];
+    if let Some(next) = rest.first() {
+        let _ = writeln!(
+            out,
+            "and {} more, each holding up {} or fewer (--all lists them)",
+            rest.len(),
+            next.total
+        );
+    }
+    out
+}
+
+pub fn blockers_json(g: &Graph, report: &Blockers) -> Value {
+    let owners: BTreeMap<&String, Value> = report
+        .owners
+        .iter()
+        .map(|(owner, s)| {
+            let stats = json!({
+                "open": s.open, "ready": s.ready, "held": s.held,
+                "behind_hold": s.behind_hold, "behind_work": s.behind_work,
+            });
+            (owner, stats)
+        })
+        .collect();
+    let blockers: Vec<Value> = report
+        .blockers
+        .iter()
+        .map(|b| {
+            json!({
+                "node": node_json(g, b.node),
+                "total": b.total,
+                "by_owner": b.by_owner,
+                "named_by": ids(g, &b.held),
+            })
+        })
+        .collect();
+    json!({ "owners": owners, "blockers": blockers })
+}
