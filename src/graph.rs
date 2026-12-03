@@ -16,6 +16,8 @@ pub const GO_PACKAGE: &str = "go package";
 pub const DART_PACKAGE: &str = "dart package";
 pub const DART_FILE: &str = "dart file";
 pub const PROTO_FILE: &str = "proto file";
+pub const SQL_QUERY_FILE: &str = "sql query file";
+pub const TABLE: &str = "table";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,13 +28,15 @@ pub enum Kind {
     External,
     /// A unit of code that others import as a whole, or that holds files: a directory.
     Package,
+    /// A database table.
+    Table,
     /// One source file.
     File,
 }
 
 impl Kind {
     pub fn is_code(self) -> bool {
-        matches!(self, Kind::Package | Kind::File)
+        matches!(self, Kind::Package | Kind::File | Kind::Table)
     }
 }
 
