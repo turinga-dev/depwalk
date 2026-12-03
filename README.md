@@ -2,7 +2,7 @@
 
 Walk a project's dependency graph and ask what blocks what in one call.
 
-**Status: early.** Level one, the task graph, works, and so does the first part of level two: Go and Dart imports at package and file level. depwalk is being built for one project first and will be opened up for wider use once it has proved itself there. Commands, the config file and the snapshot format may still change.
+**Status: early.** Level one, the task graph, works, and so does the first part of level two: Go and Dart imports at package and file level, proto files with the code generated from them, and database tables with the queries that use them. depwalk is being built for one project first and will be opened up for wider use once it has proved itself there. Commands, the config file and the snapshot format may still change.
 
 ## What it does
 
@@ -60,7 +60,9 @@ With a `[[code]]` entry in `depwalk.toml`, depwalk also reads source files. It w
 
 **Generated code.** A generated file names its source in a header comment, such as `// source: shop/v1/orders.proto`. With the header patterns in `[generated]`, that line becomes an edge from the generated file (for Go, from its package) to the source. A change to a proto file then reaches the code generated from it and everything that imports that code. Go is counted by package and Dart by file, so the Go side is the coarser one: a package that holds the code of several proto files depends on all of them.
 
-**Lookup by name.** `depwalk impact PlaceOrder` finds the proto file that declares that call. A service name, or `Service.Call`, works too.
+**Database.** With a `[sql]` section, each table is a node and each file of queries is a file that uses the tables it names. The tables are those the migrations leave: `CREATE TABLE`, `DROP TABLE` and `ALTER TABLE … RENAME TO` are applied in file-name order. A query file uses a table when the table's name follows `FROM`, `JOIN`, `INTO` or `UPDATE`; a name that is no known table, such as a subquery's, makes no edge. Code generated from a query file (by sqlc, for example) joins it through its header comment, so a change to a table reaches its queries, the generated code and everything that imports it. SQL written inside strings of other languages is not read.
+
+**Lookup by name.** `depwalk impact PlaceOrder` finds the proto file that declares that call. A service name, or `Service.Call`, works too, and so does a table's name: `depwalk impact orders`.
 
 A task joins the code through the paths in its **May touch** line: a file, a directory (everything under it), a Go file (its package), or a file not written yet (the package it will sit in).
 
@@ -143,6 +145,14 @@ header_patterns = []          # e.g. ['^//\s*[Ss]ource: (\S+)', '^// Generated f
 # Where that path may start from, tried in order. {dir} is the generated file's directory.
 roots = ["."]                 # e.g. ["proto", "{dir}/../queries"]
 header_lines = 12             # how many lines from the top are looked at
+
+# Tables and the files of queries that use them. Both lists are empty by default.
+[sql]
+migrations = ["db/migrations"]   # directories of migration files, read in name order
+queries = ["backend"]            # every other .sql file under these is a file of queries
+# A migration is read up to the first line that matches, so what undoes it is not applied.
+# Files named *.down.sql are never read.
+migration_stop = '^--s*+gooses+Down'
 ```
 
 If the tasks cannot be re-read, for example offline, a query answers from the last build and says so; the footer shows its age.

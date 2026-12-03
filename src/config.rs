@@ -22,6 +22,8 @@ pub struct Config {
     pub code: Vec<Code>,
     #[serde(default)]
     pub generated: Generated,
+    #[serde(default)]
+    pub sql: Sql,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -31,6 +33,9 @@ pub enum Language {
     Dart,
     /// Protocol Buffers files: each file is a node and an import is an edge.
     Proto,
+    /// Set by depwalk for the `[sql]` directories; not a value for `[[code]]`.
+    #[serde(skip)]
+    Sql,
 }
 
 /// Code whose imports become edges.
@@ -238,6 +243,38 @@ impl Default for Generated {
             header_patterns: Vec::new(),
             roots: default_generated_roots(),
             header_lines: default_header_lines(),
+        }
+    }
+}
+
+/// Database tables and the files of queries that use them.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sql {
+    /// Directories of migration files, read in name order. `CREATE TABLE`, `DROP TABLE` and
+    /// `ALTER TABLE … RENAME TO` leave the tables that exist now; each is a node.
+    #[serde(default)]
+    pub migrations: Vec<String>,
+    /// Directories whose other `.sql` files, at any depth, are files of queries. A query
+    /// file uses each table it names after FROM, JOIN, INTO or UPDATE.
+    #[serde(default)]
+    pub queries: Vec<String>,
+    /// A migration is read up to the first line that matches, so the statements that undo
+    /// it are not applied. The default fits goose. Files named `*.down.sql` are never read.
+    #[serde(default = "default_migration_stop")]
+    pub migration_stop: String,
+}
+
+fn default_migration_stop() -> String {
+    r"^--\s*\+goose\s+Down".into()
+}
+
+impl Default for Sql {
+    fn default() -> Self {
+        Sql {
+            migrations: Vec::new(),
+            queries: Vec::new(),
+            migration_stop: default_migration_stop(),
         }
     }
 }

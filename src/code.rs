@@ -9,9 +9,10 @@
 //!   is a file node. An `import`, `export` or `part` of a file in the checkout is an edge
 //!   between files.
 
-use crate::config::{Code, Config, Language};
+use crate::config::{Code, Config, Language, Sql};
 use crate::graph::{
     clean_path, CodeStage, Kind, Node, DART_FILE, DART_PACKAGE, GO_PACKAGE, PROTO_FILE,
+    SQL_QUERY_FILE, TABLE,
 };
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,6 +88,7 @@ fn wanted(language: Language, name: &str) -> bool {
         Language::Go => name.ends_with(".go") || name == "go.mod",
         Language::Dart => name.ends_with(".dart") || name == "pubspec.yaml",
         Language::Proto => name.ends_with(".proto"),
+        Language::Sql => name.ends_with(".sql"),
     }
 }
 
@@ -145,16 +147,18 @@ fn fnv64(hash: &mut u64, bytes: &[u8]) {
 /// Changes when a scanned file is added, removed, resized or rewritten, when the code
 /// config changes, or when depwalk itself does. `None` when no code is configured.
 pub fn fingerprint(config: &Config, root: &Path) -> Result<Option<String>, String> {
-    if config.code.is_empty() {
+    let entries = entries(config);
+    if entries.is_empty() {
         return Ok(None);
     }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     fnv64(&mut hash, env!("CARGO_PKG_VERSION").as_bytes());
-    for entry in &config.code {
-        fnv64(
-            &mut hash,
-            format!("{entry:?}{:?}", config.generated).as_bytes(),
-        );
+    fnv64(
+        &mut hash,
+        format!("{:?}{:?}", config.generated, config.sql).as_bytes(),
+    );
+    for entry in &entries {
+        fnv64(&mut hash, format!("{entry:?}").as_bytes());
         for source in sources(entry, root)? {
             fnv64(&mut hash, source.path.as_bytes());
             fnv64(&mut hash, &source.size.to_le_bytes());
@@ -205,6 +209,18 @@ impl Found {
     }
 }
 
+/// Everything to walk: the `[[code]]` entries, then the SQL directories as entries of
+/// their own.
+fn entries(config: &Config) -> Vec<Code> {
+    let sql = config.sql.migrations.iter().chain(&config.sql.queries);
+    let sql = sql.map(|path| Code {
+        language: Language::Sql,
+        path: path.clone(),
+        exclude: Vec::new(),
+    });
+    config.code.iter().cloned().chain(sql).collect()
+}
+
 fn read(source: &Source) -> Result<String, String> {
     let bytes = std::fs::read(&source.file).map_err(|e| format!("{}: {e}", source.path))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -217,14 +233,18 @@ pub fn scan(config: &Config, root: &Path) -> Result<Option<CodeStage>, String> {
     };
     let headers = Headers::new(config)?;
     let mut found = Found::default();
-    for entry in &config.code {
+    let mut sql: BTreeMap<String, Source> = BTreeMap::new();
+    for entry in &entries(config) {
         let sources = sources(entry, root)?;
         match entry.language {
             Language::Go => scan_go(entry, &sources, &headers, &mut found)?,
             Language::Dart => scan_dart(&sources, &headers, &mut found)?,
             Language::Proto => scan_proto(entry, &sources, &mut found)?,
+            // Read together below: a migration directory may sit inside a query directory.
+            Language::Sql => sql.extend(sources.into_iter().map(|s| (s.path.clone(), s))),
         }
     }
+    scan_sql(&config.sql, sql.into_values().collect(), &mut found)?;
     // A header naming a file outside the checkout, such as a library's proto, joins nothing.
     for (node, dir, named) in std::mem::take(&mut found.made_from) {
         let source = headers
@@ -682,4 +702,234 @@ pub fn dart_directives(source: &str) -> Vec<String> {
             }
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SqlToken {
+    /// A name or keyword in lower case, without quotes or a schema in front.
+    Word(String),
+    Mark(u8),
+}
+
+/// SQL as words and punctuation, with comments, strings and dollar-quoted bodies left out.
+fn sql_tokens(source: &str) -> Vec<SqlToken> {
+    let text = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut at = 0;
+    let starts = |at: usize, with: &[u8]| text[at..].starts_with(with);
+    while at < text.len() {
+        let byte = text[at];
+        if byte.is_ascii_whitespace() {
+            at += 1;
+        } else if starts(at, b"--") {
+            while at < text.len() && text[at] != b'\n' {
+                at += 1;
+            }
+        } else if starts(at, b"/*") {
+            while at < text.len() && !starts(at, b"*/") {
+                at += 1;
+            }
+            at += 2;
+        } else if byte == b'\'' {
+            // A doubled quote inside a string is one quote, so the string goes on.
+            at += 1;
+            while at < text.len() && (text[at] != b'\'' || starts(at, b"''")) {
+                at += if text[at] == b'\'' { 2 } else { 1 };
+            }
+            at += 1;
+        } else if byte == b'$' {
+            // $$ … $$ or $tag$ … $tag$: a function body, which is not read.
+            let tag_end = text[at + 1..].iter().position(|&b| b == b'$');
+            let tag = tag_end.map(|end| &text[at..at + end + 2]);
+            let is_tag = tag.is_some_and(|t| {
+                t[1..t.len() - 1]
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            });
+            match tag.filter(|_| is_tag) {
+                Some(tag) => {
+                    let body = at + tag.len();
+                    let close = text[body..].windows(tag.len()).position(|w| w == tag);
+                    at = close.map_or(text.len(), |c| body + c + tag.len());
+                }
+                None => at += 1,
+            }
+        } else if byte == b'"' || byte.is_ascii_alphabetic() || byte == b'_' {
+            // A name, perhaps quoted, perhaps with a schema: only the last part is kept.
+            let name = loop {
+                let quoted = at < text.len() && text[at] == b'"';
+                if quoted {
+                    at += 1;
+                }
+                let start = at;
+                while at < text.len()
+                    && (if quoted {
+                        text[at] != b'"'
+                    } else {
+                        text[at].is_ascii_alphanumeric() || text[at] == b'_' || text[at] == b'$'
+                    })
+                {
+                    at += 1;
+                }
+                let part = String::from_utf8_lossy(&text[start..at]).to_lowercase();
+                if quoted {
+                    at += 1;
+                }
+                let more = at + 1 < text.len()
+                    && text[at] == b'.'
+                    && (text[at + 1] == b'"'
+                        || text[at + 1].is_ascii_alphabetic()
+                        || text[at + 1] == b'_');
+                if !more {
+                    break part;
+                }
+                at += 1;
+            };
+            tokens.push(SqlToken::Word(name));
+        } else {
+            tokens.push(SqlToken::Mark(byte));
+            at += 1;
+        }
+    }
+    tokens
+}
+
+fn word(tokens: &[SqlToken], at: usize) -> Option<&str> {
+    match tokens.get(at) {
+        Some(SqlToken::Word(word)) => Some(word),
+        _ => None,
+    }
+}
+
+/// Applies a migration's `CREATE TABLE`, `DROP TABLE` and `ALTER TABLE … RENAME TO` to the
+/// tables known so far. `file` is recorded as where a new table was created.
+pub fn apply_migration(source: &str, file: &str, tables: &mut BTreeMap<String, String>) {
+    let tokens = sql_tokens(source);
+    let skip = |mut at: usize, words: &[&str]| {
+        while word(&tokens, at).is_some_and(|w| words.contains(&w)) {
+            at += 1;
+        }
+        at
+    };
+    for at in 0..tokens.len() {
+        match word(&tokens, at) {
+            Some("create") => {
+                let table = skip(
+                    at + 1,
+                    &["global", "local", "temporary", "temp", "unlogged"],
+                );
+                if word(&tokens, table) == Some("table") {
+                    if let Some(name) = word(&tokens, skip(table + 1, &["if", "not", "exists"])) {
+                        tables
+                            .entry(name.to_string())
+                            .or_insert_with(|| file.to_string());
+                    }
+                }
+            }
+            Some("drop") if word(&tokens, at + 1) == Some("table") => {
+                let mut name = skip(at + 2, &["if", "exists"]);
+                while let Some(table) = word(&tokens, name) {
+                    tables.remove(table);
+                    if tokens.get(name + 1) != Some(&SqlToken::Mark(b',')) {
+                        break;
+                    }
+                    name += 2;
+                }
+            }
+            Some("alter") if word(&tokens, at + 1) == Some("table") => {
+                let name = skip(at + 2, &["if", "exists", "only"]);
+                let renamed = word(&tokens, name + 1) == Some("rename")
+                    && word(&tokens, name + 2) == Some("to");
+                if let (true, Some(old), Some(new)) =
+                    (renamed, word(&tokens, name), word(&tokens, name + 3))
+                {
+                    if let Some(created) = tables.remove(old) {
+                        tables.insert(new.to_string(), created);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The known tables a file of queries names after FROM, JOIN, INTO or UPDATE, with each
+/// table of a comma list after FROM. A name that is no known table, such as the name of a
+/// subquery, is left out.
+pub fn tables_used(source: &str, known: &BTreeMap<String, String>) -> BTreeSet<String> {
+    let tokens = sql_tokens(source);
+    let mut used = BTreeSet::new();
+    for at in 0..tokens.len() {
+        let Some(keyword @ ("from" | "join" | "into" | "update")) = word(&tokens, at) else {
+            continue;
+        };
+        let mut name = at + 1;
+        loop {
+            if word(&tokens, name) == Some("only") {
+                name += 1;
+            }
+            let Some(table) = word(&tokens, name) else {
+                break;
+            };
+            if known.contains_key(table) {
+                used.insert(table.to_string());
+            }
+            // `FROM a, b` and `FROM a AS x, b y`: step over an alias to the comma.
+            let mut next = name + 1;
+            if word(&tokens, next) == Some("as") {
+                next += 1;
+            }
+            if word(&tokens, next).is_some() && tokens.get(next + 1) == Some(&SqlToken::Mark(b','))
+            {
+                next += 1;
+            }
+            if keyword != "from" || tokens.get(next) != Some(&SqlToken::Mark(b',')) {
+                break;
+            }
+            name = next + 1;
+        }
+    }
+    used
+}
+
+/// Tables from the migrations, then a node for each file of queries with an edge to every
+/// table it uses.
+fn scan_sql(config: &Sql, sources: Vec<Source>, found: &mut Found) -> Result<(), String> {
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let stop = Regex::new(&format!("(?m){}", config.migration_stop))
+        .map_err(|e| format!("sql.migration_stop: {e}"))?;
+    let roots: Vec<String> = config
+        .migrations
+        .iter()
+        .map(|m| format!("{}/", clean_path(m)))
+        .collect();
+    let is_migration = |path: &str| roots.iter().any(|root| path.starts_with(root.as_str()));
+
+    let mut tables: BTreeMap<String, String> = BTreeMap::new();
+    for file in sources
+        .iter()
+        .filter(|s| is_migration(&s.path) && !s.path.ends_with(".down.sql"))
+    {
+        let text = read(file)?;
+        let up = stop
+            .find(&text)
+            .map_or(text.as_str(), |m| &text[..m.start()]);
+        apply_migration(up, &file.path, &mut tables);
+    }
+    for (table, created) in &tables {
+        found.node(
+            &format!("table:{table}"),
+            Kind::Table,
+            &format!("{TABLE}, created in {created}"),
+        );
+    }
+    for file in sources.iter().filter(|s| !is_migration(&s.path)) {
+        found.node(&file.path, Kind::File, SQL_QUERY_FILE);
+        for table in tables_used(&read(file)?, &tables) {
+            found.import(&file.path, &format!("table:{table}"));
+        }
+    }
+    Ok(())
 }
