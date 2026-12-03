@@ -2,7 +2,7 @@
 
 Walk a project's dependency graph and ask what blocks what in one call.
 
-**Status: early.** Level one, the task graph, works. depwalk is being built for one project first and will be opened up for wider use once it has proved itself there. Commands, the config file and the snapshot format may still change.
+**Status: early.** Level one, the task graph, works, and so does the first part of level two: Go and Dart imports at package and file level. depwalk is being built for one project first and will be opened up for wider use once it has proved itself there. Commands, the config file and the snapshot format may still change.
 
 ## What it does
 
@@ -30,15 +30,43 @@ graph: 120 tasks (64 open), 9 external, built 2 min ago
 | `depwalk deps <node>` | What the node waits on, down to the root cause. |
 | `depwalk blocks <node>` | The open tasks that wait on the node, directly and further down. |
 | `depwalk blockers` | Where each owner's tasks stand, and the external dependencies ranked by how many open tasks each holds up. |
+| `depwalk impact <path>` | The code that imports a file, package or directory, directly and further down, and the open tasks that may change it or the code using it. |
 
-A node is an issue number (`214` or `#214`), an alias, or a hold id as the other commands print it (`hold:D-7`, or `D-7`).
+A node is an issue number (`214` or `#214`), an alias, or a hold id as the other commands print it (`hold:D-7`, or `D-7`). `impact` takes a path from the project root.
+
+```
+$ depwalk impact packages/ui/lib/src/theme.dart
+packages/ui/lib/src/theme.dart (dart file)
+used by 212 files and packages, 31 of them directly, in 3 packages:
+  packages/ui  48 files, 31 directly
+  packages/checkout  96 files, 0 directly
+  apps/shop  68 files, 0 directly
+open tasks that may change it:
+  #231 ana | Dark theme colours
+open tasks that may change code using it:
+  #214 ana | Cancel a subscription from the account screen
+graph: 120 tasks (64 open), 9 external, built 2 min ago, 540 code nodes
+```
+
+## Code
+
+With a `[[code]]` entry in `depwalk.toml`, depwalk also reads source files. It works at package and file level: an import is written in the source or it is not, so every edge is exact. It reads only the import section at the top of each file and runs no compiler.
+
+| Language | Nodes | Edges |
+|---|---|---|
+| Go | Each directory with `.go` files is a package. | An import of a path inside the module named in `go.mod`. |
+| Dart | Each directory with `pubspec.yaml` is a package; each `.dart` file under it is a file. | An `import`, `export` or `part` of a file in the checkout, by relative path or `package:` name, with every branch of a conditional import. |
+
+A task joins the code through the paths in its **May touch** line: a file, a directory (everything under it), a Go file (its package), or a file not written yet (the package it will sit in).
+
+The code part of the snapshot is rebuilt whenever a source file is added, removed or changed, so an `impact` answer always matches the checkout. This needs no network.
 
 | Option | Effect |
 |---|---|
 | `--json` | Prints JSON. |
 | `--fresh` | Rebuilds the snapshot before answering. |
 | `--owner <name>` | `blockers`: counts only this owner's tasks. |
-| `--all` | `blockers`: lists every external dependency, not the first ten. |
+| `--all` | `blockers` and `impact`: lists everything, not only the first lines. |
 | `--config <file>` | Uses this config file. |
 | `--from <file>` | Builds from a saved `gh issue list --json number,title,body,state` file, without calling GitHub. |
 
@@ -77,6 +105,8 @@ hold_field = "Hold"           # names what this task waits on outside the projec
 # issue number; any other match is looked up as an alias.
 ref_patterns = ['#\d+']
 # alias_pattern = '^(T-\d+):' # no default: matched on the title, group 1 is another name
+touch_field = "May touch"     # names the paths the task may change
+touch_pattern = '`([^`]+)`'   # what a path looks like in touch_field; group 1 is the path
 
 [hold]
 ignore = []                   # a hold matching one of these is not a hold, e.g. ['^<']
@@ -86,8 +116,20 @@ key_patterns = []             # e.g. ['\bD-\d+\b'] for decision ids
 
 [snapshot]
 path = ".depwalk/graph.json"  # relative to depwalk.toml; add .depwalk/ to .gitignore
-max_age_minutes = 15          # a query rebuilds a snapshot older than this
+max_age_minutes = 15          # a query re-reads the tasks when they are older than this
+
+# One entry per body of code. There is none by default, and the graph then holds tasks only.
+[[code]]
+language = "go"               # "go" or "dart"
+path = "backend"              # Go: the directory holding go.mod. Default: "."
+exclude = ["build", "node_modules"]  # directory names not read; dot-directories never are
+
+[[code]]
+language = "dart"
+path = "."                    # Dart: a directory above every pubspec.yaml to read
 ```
+
+If the tasks cannot be re-read, for example offline, a query answers from the last build and says so; the footer shows its age.
 
 ## Develop
 

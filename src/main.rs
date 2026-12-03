@@ -1,6 +1,6 @@
 use depwalk::config::{self, Config};
-use depwalk::graph::{Graph, Snapshot};
-use depwalk::{query, reader, render};
+use depwalk::graph::{Graph, Snapshot, TaskStage};
+use depwalk::{code, query, reader, render};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,6 +14,8 @@ commands:
   build            read the sources and write the snapshot; prints what could not be read
   deps <node>      what the node waits on, down to the root cause
   blocks <node>    the open tasks that wait on the node, directly and further down
+  impact <path>    the code that imports a file, package or directory, and the open
+                   tasks that may change it or the code using it
   blockers         where each owner's tasks stand, and the external dependencies ranked
                    by how many open tasks each holds up
 
@@ -24,7 +26,7 @@ options:
   --config <file>  default: depwalk.toml in this directory or one above it
   --from <file>    build from a saved `gh issue list --json number,title,body,state` file
   --owner <name>   blockers: count only this owner's tasks
-  --all            blockers: list every external dependency, not the first ten
+  --all            blockers and impact: list everything, not only the first lines
   --fresh          rebuild the snapshot before answering
   --json           print JSON
   --version        print the version
@@ -92,7 +94,7 @@ fn load_config(args: &Args) -> Result<(Config, PathBuf), String> {
     }
 }
 
-fn build(args: &Args, config: &Config, dir: &Path) -> Result<Snapshot, String> {
+fn read_tasks(args: &Args, config: &Config, dir: &Path) -> Result<TaskStage, String> {
     let issues = match &args.from {
         Some(file) => {
             let text =
@@ -101,24 +103,52 @@ fn build(args: &Args, config: &Config, dir: &Path) -> Result<Snapshot, String> {
         }
         None => reader::fetch(config, dir)?,
     };
-    let snapshot = reader::build(config, issues, now())?;
-    snapshot.save(&dir.join(&config.snapshot.path))?;
-    Ok(snapshot)
+    reader::build(config, issues, now())
 }
 
-/// Loads the snapshot into memory, building it first when it is missing, too old, of an
-/// older layout, or when the caller asked for a fresh one.
-fn load_graph(args: &Args, config: &Config, dir: &Path) -> Result<Graph, String> {
+/// Loads the snapshot into memory, rebuilding only the stage that is out of date: the task
+/// stage when it is missing, too old or asked for fresh, the code stage when a source file
+/// or the code config changed. With `force`, both are rebuilt.
+fn load_graph(args: &Args, config: &Config, dir: &Path, force: bool) -> Result<Graph, String> {
     let path = dir.join(&config.snapshot.path);
     let max_age = config.snapshot.max_age_minutes * 60;
-    if !args.fresh && args.from.is_none() {
-        if let Ok(snapshot) = Snapshot::load(&path) {
-            if now().saturating_sub(snapshot.built_at) < max_age {
-                return Ok(Graph::new(snapshot));
+    let fresh = force || args.fresh || args.from.is_some();
+    let (old_tasks, old_code) = match Snapshot::load(&path) {
+        Ok(old) => (Some(old.tasks), old.code),
+        Err(_) => (None, None),
+    };
+
+    let mut changed = false;
+    let tasks = match old_tasks {
+        Some(old) if !fresh && now().saturating_sub(old.built_at) < max_age => old,
+        old => match (read_tasks(args, config, dir), old) {
+            (Ok(tasks), _) => {
+                changed = true;
+                tasks
             }
+            // Offline, or GitHub is down: an older answer with its age shown beats none.
+            (Err(reason), Some(old)) if !fresh => {
+                eprintln!("depwalk: tasks were not refreshed ({reason}); using the last build");
+                old
+            }
+            (Err(reason), _) => return Err(reason),
+        },
+    };
+
+    let fingerprint = code::fingerprint(config, dir)?;
+    let code = match old_code {
+        Some(old) if !force && fingerprint.as_deref() == Some(&old.fingerprint) => Some(old),
+        _ => {
+            changed = true;
+            code::scan(config, dir)?
         }
+    };
+
+    let snapshot = Snapshot::new(tasks, code);
+    if changed {
+        snapshot.save(&path)?;
     }
-    build(args, config, dir).map(Graph::new)
+    Ok(Graph::new(snapshot))
 }
 
 fn find(g: &Graph, args: &Args) -> Result<usize, String> {
@@ -126,8 +156,13 @@ fn find(g: &Graph, args: &Args) -> Result<usize, String> {
         .node
         .as_deref()
         .ok_or(format!("{} needs a node", args.command))?;
-    g.find(name)
-        .ok_or(format!("{name} is not a node in the graph"))
+    let node = g
+        .find(name)
+        .ok_or(format!("{name} is not a node in the graph"))?;
+    if g.nodes[node].kind.is_code() {
+        return Err(format!("{name} is code; ask `depwalk impact {name}`"));
+    }
+    Ok(node)
 }
 
 fn print(args: &Args, g: &Graph, text: String, json: serde_json::Value) {
@@ -145,16 +180,31 @@ fn run(args: &Args) -> Result<(), String> {
         "version" => println!("depwalk {}", env!("CARGO_PKG_VERSION")),
         "build" => {
             let (config, dir) = load_config(args)?;
-            let g = Graph::new(build(args, &config, &dir)?);
+            let g = load_graph(args, &config, &dir, true)?;
             for warning in &g.warnings {
                 println!("warning: {warning}");
             }
             println!("{}", render::footer(&g, now()));
         }
-        "deps" | "blocks" | "blockers" => {
+        "deps" | "blocks" | "blockers" | "impact" => {
             let (config, dir) = load_config(args)?;
-            let g = load_graph(args, &config, &dir)?;
+            let g = load_graph(args, &config, &dir, false)?;
             match args.command.as_str() {
+                "impact" => {
+                    let path = args.node.as_deref().ok_or("impact needs a path")?;
+                    if g.code_count() == 0 {
+                        return Err(
+                            "the graph holds no code; add a [[code]] entry to depwalk.toml".into(),
+                        );
+                    }
+                    let targets = g.code_at(path);
+                    if targets.is_empty() {
+                        return Err(format!("{path} names no code in the graph"));
+                    }
+                    let impact = query::impact(&g, &targets);
+                    let text = render::impact_text(&g, path, &impact, args.all);
+                    print(args, &g, text, render::impact_json(&g, path, &impact));
+                }
                 "deps" => {
                     let node = find(&g, args)?;
                     let (tree, roots) = (query::deps_tree(&g, node), query::roots(&g, node));

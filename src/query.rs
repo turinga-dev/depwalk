@@ -195,3 +195,64 @@ pub fn blockers(g: &Graph, owner: Option<&str>) -> Blockers {
         blockers: list,
     }
 }
+
+/// What a change to some code reaches.
+pub struct Impact {
+    /// The code asked about: one node, or everything under a directory.
+    pub targets: Vec<usize>,
+    /// Code outside the targets that imports one of them.
+    pub direct: Vec<usize>,
+    /// Code that reaches the targets only through other code.
+    pub indirect: Vec<usize>,
+    /// Open tasks that say they may change a target.
+    pub tasks_on_targets: Vec<usize>,
+    /// Open tasks that say they may change code that uses a target, and no target itself.
+    pub tasks_on_users: Vec<usize>,
+}
+
+pub fn impact(g: &Graph, targets: &[usize]) -> Impact {
+    let mut seen = vec![false; g.nodes.len()];
+    for &target in targets {
+        seen[target] = true;
+    }
+    let mut direct = Vec::new();
+    let mut indirect = Vec::new();
+    let mut queue: std::collections::VecDeque<(usize, bool)> =
+        targets.iter().map(|&t| (t, true)).collect();
+    while let Some((node, is_target)) = queue.pop_front() {
+        for &user in &g.imported_by[node] {
+            if !seen[user] {
+                seen[user] = true;
+                if is_target {
+                    &mut direct
+                } else {
+                    &mut indirect
+                }
+                .push(user);
+                queue.push_back((user, false));
+            }
+        }
+    }
+    direct.sort_unstable();
+    indirect.sort_unstable();
+
+    let open_tasks = |nodes: &mut dyn Iterator<Item = usize>| {
+        let mut tasks: Vec<usize> = nodes
+            .flat_map(|n| g.touched_by[n].iter().copied())
+            .filter(|&t| g.nodes[t].open)
+            .collect();
+        tasks.sort_unstable();
+        tasks.dedup();
+        tasks
+    };
+    let tasks_on_targets = open_tasks(&mut targets.iter().copied());
+    let mut tasks_on_users = open_tasks(&mut direct.iter().chain(&indirect).copied());
+    tasks_on_users.retain(|t| !tasks_on_targets.contains(t));
+    Impact {
+        targets: targets.to_vec(),
+        direct,
+        indirect,
+        tasks_on_targets,
+        tasks_on_users,
+    }
+}

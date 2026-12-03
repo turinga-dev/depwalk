@@ -17,6 +17,37 @@ pub struct Config {
     pub hold: Hold,
     #[serde(default)]
     pub snapshot: SnapshotConfig,
+    /// One entry per body of code to read. Without any, the graph holds tasks only.
+    #[serde(default)]
+    pub code: Vec<Code>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    Go,
+    Dart,
+}
+
+/// Code whose imports become edges.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Code {
+    pub language: Language,
+    /// Relative to `depwalk.toml`. For Go, the directory that holds `go.mod`. For Dart, a
+    /// directory above every `pubspec.yaml` to read.
+    #[serde(default = "default_code_path")]
+    pub path: String,
+    /// Directory names that are not read, at any depth. Names starting with a dot never are.
+    #[serde(default = "default_exclude")]
+    pub exclude: Vec<String>,
+}
+
+fn default_code_path() -> String {
+    ".".into()
+}
+fn default_exclude() -> Vec<String> {
+    vec!["build".into(), "node_modules".into()]
 }
 
 /// Where the task issues come from.
@@ -55,6 +86,20 @@ pub struct Task {
     /// Matched against the issue title; the first capture group is another name for the task.
     #[serde(default)]
     pub alias_pattern: Option<String>,
+    /// The field naming the paths the task may change.
+    #[serde(default = "default_touch_field")]
+    pub touch_field: String,
+    /// What a path looks like inside `touch_field`; the first capture group is the path.
+    /// The default takes each piece of text between backticks.
+    #[serde(default = "default_touch_pattern")]
+    pub touch_pattern: String,
+}
+
+fn default_touch_field() -> String {
+    "May touch".into()
+}
+fn default_touch_pattern() -> String {
+    "`([^`]+)`".into()
 }
 
 /// How the text of a hold becomes an external node.
@@ -124,6 +169,8 @@ impl Default for Task {
             hold_field: default_hold_field(),
             ref_patterns: default_ref_patterns(),
             alias_pattern: None,
+            touch_field: default_touch_field(),
+            touch_pattern: default_touch_pattern(),
         }
     }
 }
