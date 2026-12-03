@@ -2,7 +2,7 @@
 //! nothing is guessed, so the same issues always give the same graph.
 
 use crate::config::Config;
-use crate::graph::{Kind, Node, Snapshot, SNAPSHOT_VERSION};
+use crate::graph::{clean_path, Kind, Node, TaskStage};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -63,6 +63,8 @@ struct Patterns {
     hold: Regex,
     refs: Vec<Regex>,
     alias: Option<Regex>,
+    touch: Regex,
+    touch_path: Regex,
     hold_ignore: Vec<Regex>,
     hold_keys: Vec<Regex>,
 }
@@ -99,6 +101,8 @@ impl Patterns {
                 .as_deref()
                 .map(|p| regex(p, "task.alias_pattern"))
                 .transpose()?,
+            touch: field(&task.touch_field)?,
+            touch_path: regex(&task.touch_pattern, "task.touch_pattern")?,
             hold_ignore: regexes(&config.hold.ignore, "hold.ignore")?,
             hold_keys: regexes(&config.hold.key_patterns, "hold.key_patterns")?,
         })
@@ -134,8 +138,8 @@ fn hold_id(text: &str, keys: &[Regex]) -> String {
     format!("hold:{}", short_hash(words.join(" ").trim_end_matches('.')))
 }
 
-/// Builds the snapshot. `now` is passed in so a build is repeatable in tests.
-pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<Snapshot, String> {
+/// Builds the task stage. `now` is passed in so a build is repeatable in tests.
+pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<TaskStage, String> {
     let patterns = Patterns::new(config)?;
     issues.sort_by_key(|issue| issue.number);
     issues.dedup_by_key(|issue| issue.number);
@@ -175,6 +179,7 @@ pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<Snapsh
     }
 
     let mut edges: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut touches: BTreeSet<(u32, String)> = BTreeSet::new();
     for (position, (issue, body)) in issues.iter().zip(&bodies).enumerate() {
         let from = position as u32;
         let open = nodes[position].open;
@@ -223,6 +228,16 @@ pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<Snapsh
             }
         }
 
+        // Only an open task will still change the paths it names.
+        if open {
+            let paths = patterns
+                .touch_path
+                .captures_iter(field(&patterns.touch, body));
+            for path in paths.filter_map(|c| c.get(1)) {
+                touches.insert((from, clean_path(path.as_str())));
+            }
+        }
+
         // A closed task is held by nothing, so its hold makes no node.
         let hold = field(&patterns.hold, body);
         if open && !hold.is_empty() && !patterns.hold_ignore.iter().any(|r| r.is_match(hold)) {
@@ -245,13 +260,13 @@ pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<Snapsh
         Some(repo) => format!("github issues: {repo}, label {}", config.source.label),
         None => format!("github issues: label {}", config.source.label),
     };
-    Ok(Snapshot {
-        version: SNAPSHOT_VERSION,
+    Ok(TaskStage {
         built_at: now,
         source,
         nodes,
         edges: edges.into_iter().collect(),
         aliases,
         warnings,
+        touches: touches.into_iter().collect(),
     })
 }

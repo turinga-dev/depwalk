@@ -1,0 +1,272 @@
+//! Level two, cut A: source files in, import edges and impact answers out.
+
+use depwalk::code::{self, dart_directives, go_imports};
+use depwalk::config::Config;
+use depwalk::graph::{Graph, Kind, Snapshot};
+use depwalk::{query, reader, render};
+use std::path::{Path, PathBuf};
+
+const CONFIG: &str = r#"
+[[code]]
+language = "go"
+path = "backend"
+
+[[code]]
+language = "dart"
+"#;
+
+/// A small project on disk, removed when the test ends.
+struct Project(PathBuf);
+
+impl Project {
+    fn new(name: &str, files: &[(&str, &str)]) -> Project {
+        let root = std::env::temp_dir().join(format!("depwalk-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = Project(root);
+        for (path, text) in files {
+            project.write(path, text);
+        }
+        project
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let file = self.0.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+
+    fn root(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Go: server -> api -> store. Dart: app/main -> ui barrel -> ui/button -> ui/theme, and the
+/// app's own home screen -> ui/button. `other/` is a second Go module and is not read.
+const FILES: &[(&str, &str)] = &[
+    ("backend/go.mod", "module example.com/shop/backend\n\ngo 1.22\n"),
+    ("backend/cmd/server/main.go", "package main\n\nimport (\n\t\"fmt\"\n\tapi \"example.com/shop/backend/internal/api\"\n)\n\nfunc main() { fmt.Println(api.X) }\n"),
+    ("backend/internal/api/api.go", "// Package api.\npackage api\n\nimport \"example.com/shop/backend/internal/store\"\n\nvar X = store.Y\n"),
+    ("backend/internal/api/api_test.go", "package api_test\n\nimport (\n\t\"testing\"\n\n\t\"example.com/shop/backend/internal/api\"\n)\n"),
+    ("backend/internal/store/store.go", "package store\n\nvar Y = 1\n"),
+    ("backend/other/go.mod", "module example.com/other\n"),
+    ("backend/other/x.go", "package other\n\nimport \"example.com/shop/backend/internal/store\"\n"),
+    ("backend/.cache/skip.go", "package skip\n"),
+    ("packages/ui/pubspec.yaml", "name: shop_ui # the widgets\nversion: 1.0.0\n"),
+    ("packages/ui/lib/shop_ui.dart", "library;\n\nexport 'src/button.dart';\n"),
+    ("packages/ui/lib/src/button.dart", "import 'package:flutter/material.dart';\nimport 'theme.dart';\n\nclass Button {}\n"),
+    ("packages/ui/lib/src/theme.dart", "import 'dart:ui';\n\nconst x = 'import \\'nothing.dart\\';';\n"),
+    ("apps/shop/pubspec.yaml", "name: shop\n"),
+    ("apps/shop/lib/main.dart", "import 'package:shop_ui/shop_ui.dart';\nimport 'home.dart';\n\nvoid main() {}\n"),
+    ("apps/shop/lib/home.dart", "import 'package:shop_ui/src/button.dart' show Button;\nimport 'package:shop/gone.dart';\n"),
+    ("apps/shop/build/generated.dart", "import 'package:shop_ui/shop_ui.dart';\n"),
+];
+
+fn issue(number: u64, owner: &str, touch: &str) -> reader::Issue {
+    reader::Issue {
+        number,
+        title: format!("Task {number}"),
+        body: Some(format!("- **Owner:** {owner}\n- **May touch:** {touch}\n")),
+        state: "OPEN".to_string(),
+    }
+}
+
+fn graph(project: &Project) -> Graph {
+    let config = Config::parse(CONFIG).unwrap();
+    let issues = vec![
+        issue(
+            1,
+            "ana",
+            "`backend/internal/store/store.go`, `docs/notes.md`",
+        ),
+        issue(2, "ben", "`backend/cmd/`"),
+        issue(3, "ana", "`packages/ui/lib/src/theme.dart`"),
+        issue(4, "ben", "`apps/shop/lib/new_screen.dart`"),
+    ];
+    let tasks = reader::build(&config, issues, 0).unwrap();
+    let code = code::scan(&config, project.root()).unwrap();
+    Graph::new(Snapshot::new(tasks, code))
+}
+
+fn ids(g: &Graph, nodes: &[usize]) -> Vec<String> {
+    nodes.iter().map(|&n| g.nodes[n].id.clone()).collect()
+}
+
+#[test]
+fn go_imports_stop_at_the_first_declaration() {
+    let source = "// Copyright.\n/* block */\npackage a\n\nimport \"one\"\nimport (\n\t_ \"two\" // why\n\t. \"three\"\n\tx `four`\n)\nimport y \"five\"\n\nvar s = \"import \\\"six\\\"\"\nimport \"seven\"\n";
+    assert_eq!(go_imports(source), ["one", "two", "three", "four", "five"]);
+    assert!(go_imports("not go at all").is_empty());
+}
+
+#[test]
+fn dart_directives_take_every_branch_and_skip_part_of() {
+    let source = "// A file.\n/* outer /* nested */ still */\n@TestOn('vm')\nlibrary shop.main;\n\nimport 'a.dart';\nimport \"b.dart\" as b show X;\nimport 'stub.dart'\n    if (dart.library.io) 'io.dart'\n    if (dart.library.html) 'web.dart';\nexport 'c.dart';\npart 'd.g.dart';\n\nclass A { final s = 'import e.dart'; }\nimport 'late.dart';\n";
+    assert_eq!(
+        dart_directives(source),
+        [
+            "a.dart",
+            "b.dart",
+            "stub.dart",
+            "io.dart",
+            "web.dart",
+            "c.dart",
+            "d.g.dart"
+        ]
+    );
+    assert!(dart_directives("part of 'library.dart';\n\nclass B {}\n").is_empty());
+}
+
+#[test]
+fn packages_and_files_become_nodes() {
+    let project = Project::new("nodes", FILES);
+    let g = graph(&project);
+    let code: Vec<String> = g
+        .nodes
+        .iter()
+        .filter(|n| n.kind.is_code())
+        .map(|n| format!("{} ({})", n.id, n.title))
+        .collect();
+    assert_eq!(
+        code,
+        [
+            "apps/shop (dart package)",
+            "apps/shop/lib/home.dart (dart file)",
+            "apps/shop/lib/main.dart (dart file)",
+            "backend/cmd/server (go package)",
+            "backend/internal/api (go package)",
+            "backend/internal/store (go package)",
+            "packages/ui (dart package)",
+            "packages/ui/lib/shop_ui.dart (dart file)",
+            "packages/ui/lib/src/button.dart (dart file)",
+            "packages/ui/lib/src/theme.dart (dart file)",
+        ],
+        "the other module, the hidden directory and build/ are not read"
+    );
+    assert_eq!(g.count(Kind::Task), 4);
+    assert_eq!(
+        g.warnings,
+        ["apps/shop/lib/home.dart: names package:shop/gone.dart, which is not in the checkout"]
+    );
+}
+
+#[test]
+fn impact_follows_go_imports_between_packages() {
+    let project = Project::new("go", FILES);
+    let g = graph(&project);
+    let impact = query::impact(&g, &g.code_at("backend/internal/store"));
+    assert_eq!(ids(&g, &impact.direct), ["backend/internal/api"]);
+    assert_eq!(ids(&g, &impact.indirect), ["backend/cmd/server"]);
+    assert_eq!(
+        ids(&g, &impact.tasks_on_targets),
+        ["#1"],
+        "a Go file names its package"
+    );
+    assert_eq!(
+        ids(&g, &impact.tasks_on_users),
+        ["#2"],
+        "a directory names what is under it"
+    );
+
+    let by_file = g.code_at("backend/internal/store/store.go");
+    assert_eq!(ids(&g, &by_file), ["backend/internal/store"]);
+}
+
+#[test]
+fn impact_follows_dart_imports_between_files() {
+    let project = Project::new("dart", FILES);
+    let g = graph(&project);
+    let impact = query::impact(&g, &g.code_at("packages/ui/lib/src/theme.dart"));
+    assert_eq!(ids(&g, &impact.direct), ["packages/ui/lib/src/button.dart"]);
+    assert_eq!(
+        ids(&g, &impact.indirect),
+        [
+            "apps/shop/lib/home.dart",
+            "apps/shop/lib/main.dart",
+            "packages/ui/lib/shop_ui.dart"
+        ],
+        "through the barrel file's export and the package: import"
+    );
+    assert_eq!(ids(&g, &impact.tasks_on_targets), ["#3"]);
+    assert!(
+        impact.tasks_on_users.is_empty(),
+        "a file not written yet touches only its package"
+    );
+
+    let text = render::impact_text(&g, "packages/ui/lib/src/theme.dart", &impact, false);
+    assert!(text.starts_with("packages/ui/lib/src/theme.dart (dart file)\nused by 4 files and packages, 1 of them directly, in 2 packages:\n  packages/ui  2 files, 1 directly\n  apps/shop  2 files, 0 directly\n"), "{text}");
+}
+
+#[test]
+fn a_package_directory_names_everything_under_it() {
+    let project = Project::new("dir", FILES);
+    let g = graph(&project);
+    let targets = g.code_at("packages/ui/");
+    assert_eq!(targets.len(), 4, "the package and its three files");
+    let impact = query::impact(&g, &targets);
+    assert_eq!(
+        ids(&g, &impact.direct),
+        ["apps/shop/lib/home.dart", "apps/shop/lib/main.dart"]
+    );
+    assert!(impact.indirect.is_empty());
+
+    let app = query::impact(&g, &g.code_at("apps/shop"));
+    assert_eq!(
+        ids(&g, &app.tasks_on_targets),
+        ["#4"],
+        "the new file's package"
+    );
+    assert!(g.code_at("apps/shop/lib/new_screen.dart").is_empty());
+    assert!(g.code_at("docs").is_empty());
+}
+
+#[test]
+fn the_fingerprint_changes_only_when_a_source_file_does() {
+    let project = Project::new("fingerprint", FILES);
+    let config = Config::parse(CONFIG).unwrap();
+    let before = code::fingerprint(&config, project.root()).unwrap().unwrap();
+    assert_eq!(
+        code::fingerprint(&config, project.root()).unwrap().unwrap(),
+        before
+    );
+    assert_eq!(
+        code::scan(&config, project.root())
+            .unwrap()
+            .unwrap()
+            .fingerprint,
+        before
+    );
+
+    project.write("README.md", "not code\n");
+    assert_eq!(
+        code::fingerprint(&config, project.root()).unwrap().unwrap(),
+        before
+    );
+
+    project.write("backend/internal/store/more.go", "package store\n");
+    assert_ne!(
+        code::fingerprint(&config, project.root()).unwrap().unwrap(),
+        before
+    );
+
+    assert_eq!(
+        code::fingerprint(&Config::default(), project.root()).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn level_one_answers_ignore_code() {
+    let project = Project::new("levels", FILES);
+    let g = graph(&project);
+    let report = query::blockers(&g, None);
+    assert_eq!(report.owners["ana"].open, 2);
+    assert_eq!(report.owners["ana"].ready, 2);
+    assert!(report.blockers.is_empty());
+    assert_eq!(render::footer(&g, 0), "graph: 4 tasks (4 open), 0 external, built 0 min ago, 10 code nodes, 1 warnings (run `depwalk build` to see them)");
+}

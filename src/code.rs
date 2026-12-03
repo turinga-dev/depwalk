@@ -1,0 +1,528 @@
+//! Turns source files into code nodes and import edges, at package and file level.
+//!
+//! An import is written in the source or it is not, so every edge here is exact. The readers
+//! look only at the import section at the top of a file and never run a compiler.
+//!
+//! - Go: a directory with `.go` files is a package node. An import of a path inside the
+//!   module (from `go.mod`) is an edge between packages.
+//! - Dart: a directory with `pubspec.yaml` is a package node and each `.dart` file beneath it
+//!   is a file node. An `import`, `export` or `part` of a file in the checkout is an edge
+//!   between files.
+
+use crate::config::{Code, Config, Language};
+use crate::graph::{clean_path, CodeStage, Kind, Node, DART_FILE, DART_PACKAGE, GO_PACKAGE};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+/// How many imports of missing files are listed before the rest are only counted.
+const MISSING_SHOWN: usize = 10;
+
+struct Source {
+    /// From the project root, with forward slashes.
+    path: String,
+    file: PathBuf,
+    size: u64,
+    modified: u128,
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir == "." {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or(".", |(dir, _)| dir)
+}
+
+/// Every file under `dir` the readers of `entry` care about, in a fixed order. A directory
+/// that starts another Go module is left to its own `[[code]]` entry.
+fn walk(entry: &Code, root: &Path, dir: &str, out: &mut Vec<Source>) -> Result<(), String> {
+    let here = if dir == "." {
+        root.to_path_buf()
+    } else {
+        root.join(dir)
+    };
+    let listing = std::fs::read_dir(&here).map_err(|e| format!("{}: {e}", here.display()))?;
+    let mut entries: Vec<_> = listing.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for item in entries {
+        let name = item.file_name().to_string_lossy().into_owned();
+        let Ok(kind) = item.file_type() else { continue };
+        let path = join(dir, &name);
+        if kind.is_dir() {
+            let skipped = name.starts_with('.') || entry.exclude.contains(&name);
+            let other_module = entry.language == Language::Go
+                && clean_path(&entry.path) != path
+                && item.path().join("go.mod").is_file();
+            if !skipped && !other_module {
+                walk(entry, root, &path, out)?;
+            }
+        } else if kind.is_file() && wanted(entry.language, &name) {
+            let meta = item.metadata().map_err(|e| format!("{path}: {e}"))?;
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            out.push(Source {
+                path,
+                file: item.path(),
+                size: meta.len(),
+                modified,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn wanted(language: Language, name: &str) -> bool {
+    match language {
+        Language::Go => name.ends_with(".go") || name == "go.mod",
+        Language::Dart => name.ends_with(".dart") || name == "pubspec.yaml",
+    }
+}
+
+fn sources(entry: &Code, root: &Path) -> Result<Vec<Source>, String> {
+    let mut out = Vec::new();
+    walk(entry, root, &clean_path(&entry.path), &mut out)?;
+    Ok(out)
+}
+
+fn fnv64(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+/// Changes when a scanned file is added, removed, resized or rewritten, when the code
+/// config changes, or when depwalk itself does. `None` when no code is configured.
+pub fn fingerprint(config: &Config, root: &Path) -> Result<Option<String>, String> {
+    if config.code.is_empty() {
+        return Ok(None);
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv64(&mut hash, env!("CARGO_PKG_VERSION").as_bytes());
+    for entry in &config.code {
+        fnv64(&mut hash, format!("{entry:?}").as_bytes());
+        for source in sources(entry, root)? {
+            fnv64(&mut hash, source.path.as_bytes());
+            fnv64(&mut hash, &source.size.to_le_bytes());
+            fnv64(&mut hash, &source.modified.to_le_bytes());
+        }
+    }
+    Ok(Some(format!("{hash:016x}")))
+}
+
+#[derive(Default)]
+struct Found {
+    nodes: BTreeMap<String, Node>,
+    /// By id, so the edges survive the sort that numbers the nodes.
+    imports: BTreeSet<(String, String)>,
+    missing: Vec<String>,
+}
+
+impl Found {
+    fn node(&mut self, id: &str, kind: Kind, title: &str) {
+        self.nodes.entry(id.to_string()).or_insert_with(|| Node {
+            id: id.to_string(),
+            kind,
+            title: title.to_string(),
+            open: true,
+            owner: None,
+        });
+    }
+
+    fn import(&mut self, from: &str, to: &str) {
+        if from != to {
+            self.imports.insert((from.to_string(), to.to_string()));
+        }
+    }
+}
+
+fn read(source: &Source) -> Result<String, String> {
+    let bytes = std::fs::read(&source.file).map_err(|e| format!("{}: {e}", source.path))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Reads every configured language. `None` when no code is configured.
+pub fn scan(config: &Config, root: &Path) -> Result<Option<CodeStage>, String> {
+    let Some(fingerprint) = fingerprint(config, root)? else {
+        return Ok(None);
+    };
+    let mut found = Found::default();
+    for entry in &config.code {
+        let sources = sources(entry, root)?;
+        match entry.language {
+            Language::Go => scan_go(entry, &sources, &mut found)?,
+            Language::Dart => scan_dart(&sources, &mut found)?,
+        }
+    }
+
+    let nodes: Vec<Node> = found.nodes.into_values().collect();
+    let position = |id: &str| nodes.binary_search_by(|n| n.id.as_str().cmp(id)).ok();
+    let imports = found
+        .imports
+        .iter()
+        .filter_map(|(from, to)| Some((position(from)? as u32, position(to)? as u32)))
+        .collect();
+    let mut warnings: Vec<String> = found.missing.iter().take(MISSING_SHOWN).cloned().collect();
+    if found.missing.len() > MISSING_SHOWN {
+        warnings.push(format!(
+            "and {} more imports of files that are not in the checkout",
+            found.missing.len() - MISSING_SHOWN
+        ));
+    }
+    Ok(Some(CodeStage {
+        fingerprint,
+        nodes,
+        imports,
+        warnings,
+    }))
+}
+
+fn scan_go(entry: &Code, sources: &[Source], found: &mut Found) -> Result<(), String> {
+    let root = clean_path(&entry.path);
+    let mod_file = join(&root, "go.mod");
+    let Some(go_mod) = sources.iter().find(|s| s.path == mod_file) else {
+        return Err(format!(
+            "{mod_file}: a Go code entry needs go.mod in its path"
+        ));
+    };
+    let text = read(go_mod)?;
+    let module = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("module "))
+        .map(|name| name.trim().trim_matches('"').to_string())
+        .ok_or(format!("{mod_file}: no module line"))?;
+
+    let files: Vec<&Source> = sources.iter().filter(|s| s.path.ends_with(".go")).collect();
+    for file in &files {
+        found.node(parent(&file.path), Kind::Package, GO_PACKAGE);
+    }
+    for file in files {
+        let package = parent(&file.path);
+        for import in go_imports(&read(file)?) {
+            let inside = match import.strip_prefix(&module) {
+                Some("") => root.clone(),
+                Some(rest) if rest.starts_with('/') => join(&root, &rest[1..]),
+                _ => continue,
+            };
+            if found.nodes.contains_key(&inside) {
+                found.import(package, &inside);
+            } else {
+                found.missing.push(format!(
+                    "{}: imports {import}, which has no Go files",
+                    file.path
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan_dart(sources: &[Source], found: &mut Found) -> Result<(), String> {
+    // Package directory by package name, for `package:name/...` imports.
+    let mut by_name: BTreeMap<String, String> = BTreeMap::new();
+    let mut packages: BTreeSet<String> = BTreeSet::new();
+    for pubspec in sources.iter().filter(|s| s.path.ends_with("pubspec.yaml")) {
+        let dir = parent(&pubspec.path).to_string();
+        let text = read(pubspec)?;
+        let name = text.lines().find_map(|line| line.strip_prefix("name:"));
+        if let Some(name) = name {
+            let name = name
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches(['"', '\'']);
+            by_name.insert(name.to_string(), dir.clone());
+        }
+        packages.insert(dir);
+    }
+    let package_of = |file: &str| {
+        let mut dir = parent(file);
+        loop {
+            if packages.contains(dir) {
+                return Some(dir.to_string());
+            }
+            if dir == "." {
+                return None;
+            }
+            dir = parent(dir);
+        }
+    };
+
+    let files: Vec<&Source> = sources
+        .iter()
+        .filter(|s| s.path.ends_with(".dart"))
+        .collect();
+    let known: BTreeSet<&str> = files.iter().map(|s| s.path.as_str()).collect();
+    for file in &files {
+        found.node(&file.path, Kind::File, DART_FILE);
+        if let Some(package) = package_of(&file.path) {
+            found.node(&package, Kind::Package, DART_PACKAGE);
+        }
+    }
+    for file in files {
+        for uri in dart_directives(&read(file)?) {
+            let target = if let Some(rest) = uri.strip_prefix("package:") {
+                let Some((name, inside)) = rest.split_once('/') else {
+                    continue;
+                };
+                // Another name is a package from outside the checkout.
+                let Some(dir) = by_name.get(name) else {
+                    continue;
+                };
+                join(dir, &format!("lib/{inside}"))
+            } else if uri.contains(':') {
+                continue; // dart:core and other schemes
+            } else {
+                match resolve(parent(&file.path), &uri) {
+                    Some(path) => path,
+                    None => continue,
+                }
+            };
+            if known.contains(target.as_str()) {
+                found.import(&file.path, &target);
+            } else {
+                found.missing.push(format!(
+                    "{}: names {uri}, which is not in the checkout",
+                    file.path
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A relative URI from a directory, with `.` and `..` worked out. `None` if it leaves the root.
+fn resolve(dir: &str, uri: &str) -> Option<String> {
+    let mut parts: Vec<&str> = if dir == "." {
+        Vec::new()
+    } else {
+        dir.split('/').collect()
+    };
+    for part in uri.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            name => parts.push(name),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// A cursor over source text that knows comments and strings, shared by both readers.
+struct Scanner<'a> {
+    text: &'a [u8],
+    at: usize,
+    /// Dart block comments nest; Go's do not.
+    nested_comments: bool,
+}
+
+impl<'a> Scanner<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.text.get(self.at).copied()
+    }
+
+    fn starts_with(&self, text: &str) -> bool {
+        self.text[self.at..].starts_with(text.as_bytes())
+    }
+
+    /// Moves past spaces and comments.
+    fn skip_blank(&mut self) {
+        loop {
+            while self.peek().is_some_and(|b| b.is_ascii_whitespace()) {
+                self.at += 1;
+            }
+            if self.starts_with("//") {
+                while self.peek().is_some_and(|b| b != b'\n') {
+                    self.at += 1;
+                }
+            } else if self.starts_with("/*") {
+                let mut depth = 0;
+                while self.at < self.text.len() {
+                    if self.starts_with("/*") && (depth == 0 || self.nested_comments) {
+                        depth += 1;
+                        self.at += 2;
+                    } else if self.starts_with("*/") {
+                        depth -= 1;
+                        self.at += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        self.at += 1;
+                    }
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn word(&mut self) -> &'a str {
+        let start = self.at;
+        while self
+            .peek()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            self.at += 1;
+        }
+        std::str::from_utf8(&self.text[start..self.at]).unwrap_or("")
+    }
+
+    /// Reads a string literal that starts here and returns what is between its quotes.
+    /// Import paths hold no escapes worth decoding, so a backslash only guards the quote.
+    fn string(&mut self) -> Option<String> {
+        let quote = self.peek().filter(|b| matches!(b, b'"' | b'\'' | b'`'))?;
+        self.at += 1;
+        let start = self.at;
+        while let Some(byte) = self.peek() {
+            if byte == quote {
+                let inside = String::from_utf8_lossy(&self.text[start..self.at]).into_owned();
+                self.at += 1;
+                return Some(inside);
+            }
+            self.at += if byte == b'\\' && quote != b'`' { 2 } else { 1 };
+        }
+        None
+    }
+}
+
+/// The import paths of a Go file. Imports come after the package clause and before any
+/// other declaration, so reading stops at the first token that is not an import.
+pub fn go_imports(source: &str) -> Vec<String> {
+    let mut scan = Scanner {
+        text: source.as_bytes(),
+        at: 0,
+        nested_comments: false,
+    };
+    let mut imports = Vec::new();
+    scan.skip_blank();
+    if scan.word() != "package" {
+        return imports;
+    }
+    scan.skip_blank();
+    scan.word();
+    loop {
+        scan.skip_blank();
+        if scan.peek() == Some(b';') {
+            scan.at += 1;
+            continue;
+        }
+        if scan.word() != "import" {
+            return imports;
+        }
+        scan.skip_blank();
+        if scan.peek() != Some(b'(') {
+            // One import: an optional alias, `.` or `_`, then the path.
+            if scan.peek() == Some(b'.') {
+                scan.at += 1;
+            } else {
+                scan.word();
+            }
+            scan.skip_blank();
+            match scan.string() {
+                Some(path) => imports.push(path),
+                None => return imports,
+            }
+            continue;
+        }
+        scan.at += 1;
+        loop {
+            scan.skip_blank();
+            match scan.peek() {
+                Some(b'"' | b'`') => imports.extend(scan.string()),
+                Some(b')') => {
+                    scan.at += 1;
+                    break;
+                }
+                Some(b'.' | b';') => scan.at += 1,
+                Some(b) if b.is_ascii_alphanumeric() || b == b'_' => {
+                    scan.word();
+                }
+                _ => return imports,
+            }
+        }
+    }
+}
+
+/// The URIs of a Dart file's `import`, `export` and `part` directives, with every branch of
+/// a conditional import. Directives come first in a file, after an optional `library` line
+/// and annotations, so reading stops at the first other declaration.
+pub fn dart_directives(source: &str) -> Vec<String> {
+    let mut scan = Scanner {
+        text: source.as_bytes(),
+        at: 0,
+        nested_comments: true,
+    };
+    let mut uris = Vec::new();
+    loop {
+        scan.skip_blank();
+        if scan.peek() == Some(b'@') {
+            // An annotation: a dotted name and, perhaps, arguments.
+            scan.at += 1;
+            while scan
+                .peek()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+            {
+                scan.at += 1;
+            }
+            scan.skip_blank();
+            if scan.peek() == Some(b'(') {
+                let mut depth = 0;
+                while let Some(byte) = scan.peek() {
+                    match byte {
+                        b'"' | b'\'' => {
+                            scan.string();
+                            continue;
+                        }
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    scan.at += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let keep = match scan.word() {
+            "import" | "export" => true,
+            "part" => {
+                scan.skip_blank();
+                // `part of` names the library this file belongs to; the library's own
+                // `part` line already makes the edge.
+                scan.word() != "of"
+            }
+            "library" => false,
+            _ => return uris,
+        };
+        // To the end of the directive, taking each string on the way.
+        loop {
+            scan.skip_blank();
+            match scan.peek() {
+                Some(b';') => {
+                    scan.at += 1;
+                    break;
+                }
+                Some(b'"' | b'\'') => match scan.string() {
+                    Some(uri) if keep => uris.push(uri),
+                    Some(_) => {}
+                    None => return uris,
+                },
+                Some(_) => scan.at += 1,
+                None => return uris,
+            }
+        }
+    }
+}

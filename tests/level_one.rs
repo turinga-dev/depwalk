@@ -92,7 +92,10 @@ fn issues() -> Vec<reader::Issue> {
 }
 
 fn snapshot() -> Snapshot {
-    reader::build(&Config::parse(CONFIG).unwrap(), issues(), 1_000).unwrap()
+    Snapshot::new(
+        reader::build(&Config::parse(CONFIG).unwrap(), issues(), 1_000).unwrap(),
+        None,
+    )
 }
 
 fn graph() -> Graph {
@@ -225,7 +228,10 @@ fn a_cycle_ends_instead_of_looping() {
         issue(1, "A", "OPEN", &["- **After:** #2"]),
         issue(2, "B", "OPEN", &["- **After:** #1"]),
     ];
-    let g = Graph::new(reader::build(&Config::default(), list, 0).unwrap());
+    let g = Graph::new(Snapshot::new(
+        reader::build(&Config::default(), list, 0).unwrap(),
+        None,
+    ));
     let a = g.find("1").unwrap();
     assert_eq!(
         query::deps_tree(&g, a).len(),
@@ -240,7 +246,10 @@ fn a_cycle_ends_instead_of_looping() {
 fn the_same_issues_give_the_same_snapshot() {
     let mut reversed = issues();
     reversed.reverse();
-    let other = reader::build(&Config::parse(CONFIG).unwrap(), reversed, 1_000).unwrap();
+    let other = Snapshot::new(
+        reader::build(&Config::parse(CONFIG).unwrap(), reversed, 1_000).unwrap(),
+        None,
+    );
     assert_eq!(
         serde_json::to_string(&snapshot()).unwrap(),
         serde_json::to_string(&other).unwrap()
@@ -270,7 +279,10 @@ fn text_answers_are_short_and_drop_link_addresses() {
             "- **Hold:** approval ([brd.md](https://example.com/brd.md) §2)",
         ],
     )];
-    let g = Graph::new(reader::build(&Config::default(), list, 0).unwrap());
+    let g = Graph::new(Snapshot::new(
+        reader::build(&Config::default(), list, 0).unwrap(),
+        None,
+    ));
     let start = g.find("1").unwrap();
     let text = render::deps_text(
         &g,

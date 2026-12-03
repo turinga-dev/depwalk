@@ -1,7 +1,7 @@
 //! Answers as short text for people and agents, or as JSON for programs.
 
 use crate::graph::{Graph, Kind};
-use crate::query::{self, Blocked, Blockers, TreeLine};
+use crate::query::{self, Blocked, Blockers, Impact, TreeLine};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -83,6 +83,9 @@ pub fn footer(g: &Graph, now: u64) -> String {
         g.count(Kind::Task),
         g.count(Kind::External)
     );
+    if g.code_count() > 0 {
+        let _ = write!(line, ", {} code nodes", g.code_count());
+    }
     if !g.warnings.is_empty() {
         let _ = write!(
             line,
@@ -91,6 +94,120 @@ pub fn footer(g: &Graph, now: u64) -> String {
         );
     }
     line
+}
+
+/// How many groups of users the text answer lists unless the caller asks for all of them.
+pub const USERS_SHOWN: usize = 15;
+
+fn task_lines(out: &mut String, g: &Graph, title: &str, tasks: &[usize], all: bool) {
+    if tasks.is_empty() {
+        return;
+    }
+    let shown = if all {
+        tasks.len()
+    } else {
+        USERS_SHOWN.min(tasks.len())
+    };
+    let _ = writeln!(out, "{title}");
+    for &task in &tasks[..shown] {
+        let _ = writeln!(out, "  {}", label(g, task));
+    }
+    if shown < tasks.len() {
+        let _ = writeln!(
+            out,
+            "  and {} more tasks (--all lists them)",
+            tasks.len() - shown
+        );
+    }
+}
+
+/// `path` is what the caller asked about, which may be a directory that is no node itself.
+pub fn impact_text(g: &Graph, path: &str, impact: &Impact, all: bool) -> String {
+    let mut out = match impact.targets[..] {
+        [one] => format!("{} ({})\n", g.nodes[one].id, g.nodes[one].title),
+        _ => format!("{path} ({} files and packages)\n", impact.targets.len()),
+    };
+    let users = impact.direct.len() + impact.indirect.len();
+    if users == 0 {
+        out.push_str("no code outside it imports it\n");
+    } else {
+        // Counted by package, so a package with hundreds of files is one line.
+        let mut groups: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        for &node in &impact.direct {
+            let count = groups.entry(g.group_of(node)).or_default();
+            *count = (count.0 + 1, count.1 + 1);
+        }
+        for &node in &impact.indirect {
+            groups.entry(g.group_of(node)).or_default().0 += 1;
+        }
+        let mut groups: Vec<(usize, (usize, usize))> = groups.into_iter().collect();
+        groups.sort_by(|a, b| (b.1 .1, b.1 .0).cmp(&(a.1 .1, a.1 .0)).then(a.0.cmp(&b.0)));
+        let _ = writeln!(
+            out,
+            "used by {users} files and packages, {} of them directly, in {} packages:",
+            impact.direct.len(),
+            groups.len()
+        );
+        let shown = if all {
+            groups.len()
+        } else {
+            USERS_SHOWN.min(groups.len())
+        };
+        for &(group, (total, direct)) in &groups[..shown] {
+            let id = &g.nodes[group].id;
+            // A Go package is one node; a Dart package is counted by its files.
+            let _ = if g.nodes[group].title == crate::graph::GO_PACKAGE {
+                writeln!(out, "  {id}{}", if direct > 0 { "  directly" } else { "" })
+            } else {
+                writeln!(out, "  {id}  {total} files, {direct} directly")
+            };
+        }
+        if shown < groups.len() {
+            let _ = writeln!(
+                out,
+                "  and {} more packages (--all lists them)",
+                groups.len() - shown
+            );
+        }
+        if all {
+            out.push_str("every file and package that uses it:\n");
+            for (nodes, how) in [(&impact.direct, "  directly"), (&impact.indirect, "")] {
+                for &node in nodes {
+                    let _ = writeln!(out, "  {}{how}", g.nodes[node].id);
+                }
+            }
+        }
+    }
+    task_lines(
+        &mut out,
+        g,
+        "open tasks that may change it:",
+        &impact.tasks_on_targets,
+        all,
+    );
+    task_lines(
+        &mut out,
+        g,
+        "open tasks that may change code using it:",
+        &impact.tasks_on_users,
+        all,
+    );
+    if impact.tasks_on_targets.is_empty() && impact.tasks_on_users.is_empty() {
+        out.push_str("no open task names it or the code using it\n");
+    }
+    out
+}
+
+pub fn impact_json(g: &Graph, path: &str, impact: &Impact) -> Value {
+    let tasks = |nodes: &[usize]| nodes.iter().map(|&n| node_json(g, n)).collect::<Vec<_>>();
+    json!({
+        "path": path,
+        "targets": ids(g, &impact.targets),
+        "direct": ids(g, &impact.direct),
+        "indirect": ids(g, &impact.indirect),
+        "tasks_on_targets": tasks(&impact.tasks_on_targets),
+        "tasks_on_users": tasks(&impact.tasks_on_users),
+    })
 }
 
 pub fn deps_text(g: &Graph, start: usize, tree: &[TreeLine], roots: &[usize]) -> String {

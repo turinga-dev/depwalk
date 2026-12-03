@@ -9,6 +9,7 @@
 //!
 //! A long-running server can later hold a [`graph::Graph`] and call [`query`] directly.
 
+pub mod code;
 pub mod config;
 pub mod graph;
 pub mod query;
