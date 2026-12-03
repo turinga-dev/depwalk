@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::path::Path;
 
 /// Raised when the snapshot layout changes, so an old file is rebuilt instead of misread.
-pub const SNAPSHOT_VERSION: u32 = 2;
+pub const SNAPSHOT_VERSION: u32 = 3;
 
 pub const GO_PACKAGE: &str = "go package";
 pub const DART_PACKAGE: &str = "dart package";
@@ -18,6 +18,7 @@ pub const DART_FILE: &str = "dart file";
 pub const PROTO_FILE: &str = "proto file";
 pub const SQL_QUERY_FILE: &str = "sql query file";
 pub const TABLE: &str = "table";
+pub const DOCUMENT: &str = "document";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -30,13 +31,15 @@ pub enum Kind {
     Package,
     /// A database table.
     Table,
+    /// An entry of a specification, such as a requirement or a screen.
+    Spec,
     /// One source file.
     File,
 }
 
 impl Kind {
     pub fn is_code(self) -> bool {
-        matches!(self, Kind::Package | Kind::File | Kind::Table)
+        matches!(self, Kind::Package | Kind::File | Kind::Table | Kind::Spec)
     }
 }
 
@@ -74,6 +77,10 @@ pub struct TaskStage {
     /// matched to code when the graph is joined, so a code rebuild needs no task rebuild.
     #[serde(default)]
     pub touches: Vec<(u32, String)>,
+    /// `(task, id)`: what each open task mentions that looks like a specification entry.
+    /// Joined to the entry, when there is one, like `touches`.
+    #[serde(default)]
+    pub cites: Vec<(u32, String)>,
 }
 
 /// What the code readers found.
@@ -85,6 +92,11 @@ pub struct CodeStage {
     pub nodes: Vec<Node>,
     /// `(from, to)` as positions in `nodes`: `from` imports `to`.
     pub imports: Vec<(u32, u32)>,
+    /// `(from, to)` as positions in `nodes`: `from` mentions the specification entry `to`.
+    /// A mention is weaker than an import: it says the two belong together, not that one
+    /// breaks when the other changes.
+    #[serde(default)]
+    pub cites: Vec<(u32, u32)>,
     pub warnings: Vec<String>,
 }
 
@@ -153,6 +165,10 @@ pub struct Graph {
     pub imported_by: Vec<Vec<usize>>,
     /// `touched_by[n]`: the tasks that say they may change code node `n`.
     pub touched_by: Vec<Vec<usize>>,
+    /// `cites[n]`: the specification entries `n` mentions.
+    pub cites: Vec<Vec<usize>>,
+    /// `cited_by[n]`: the code, documents and open tasks that mention entry `n`.
+    pub cited_by: Vec<Vec<usize>>,
     pub built_at: u64,
     pub source: String,
     pub warnings: Vec<String>,
@@ -168,10 +184,12 @@ impl Graph {
         let mut nodes = tasks.nodes;
         let mut warnings = tasks.warnings;
         let mut import_edges = Vec::new();
+        let mut cite_edges = Vec::new();
         if let Some(code) = code {
             nodes.extend(code.nodes);
             warnings.extend(code.warnings);
             import_edges = code.imports;
+            cite_edges = code.cites;
         }
         let count = nodes.len();
         let link = |edges: &[(u32, u32)], offset: usize| {
@@ -188,6 +206,7 @@ impl Graph {
         };
         let (waits_on, waited_by) = link(&tasks.edges, 0);
         let (imports, imported_by) = link(&import_edges, first_code);
+        let (cites, cited_by) = link(&cite_edges, first_code);
         let index = nodes
             .iter()
             .enumerate()
@@ -200,6 +219,8 @@ impl Graph {
             imports,
             imported_by,
             touched_by: vec![Vec::new(); count],
+            cites,
+            cited_by,
             built_at: tasks.built_at,
             source: tasks.source,
             warnings,
@@ -218,6 +239,15 @@ impl Graph {
                 if !by.contains(&(task as usize)) {
                     by.push(task as usize);
                 }
+            }
+        }
+        for (task, id) in tasks.cites {
+            let task = task as usize;
+            let entry = graph.index.get(&id).copied();
+            let entry = entry.filter(|&n| graph.nodes[n].kind == Kind::Spec);
+            if let Some(entry) = entry.filter(|n| !graph.cites[task].contains(n)) {
+                graph.cites[task].push(entry);
+                graph.cited_by[entry].push(task);
             }
         }
         graph

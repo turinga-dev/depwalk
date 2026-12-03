@@ -65,6 +65,7 @@ struct Patterns {
     alias: Option<Regex>,
     touch: Regex,
     touch_path: Regex,
+    mentions: Vec<Regex>,
     hold_ignore: Vec<Regex>,
     hold_keys: Vec<Regex>,
 }
@@ -103,6 +104,12 @@ impl Patterns {
                 .transpose()?,
             touch: field(&task.touch_field)?,
             touch_path: regex(&task.touch_pattern, "task.touch_pattern")?,
+            mentions: config
+                .cite
+                .kind
+                .iter()
+                .map(|kind| regex(&kind.mention, "cite.kind.mention"))
+                .collect::<Result<_, _>>()?,
             hold_ignore: regexes(&config.hold.ignore, "hold.ignore")?,
             hold_keys: regexes(&config.hold.key_patterns, "hold.key_patterns")?,
         })
@@ -181,6 +188,7 @@ pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<TaskSt
 
     let mut edges: BTreeSet<(u32, u32)> = BTreeSet::new();
     let mut touches: BTreeSet<(u32, String)> = BTreeSet::new();
+    let mut cites: BTreeSet<(u32, String)> = BTreeSet::new();
     for (position, (issue, body)) in issues.iter().zip(&bodies).enumerate() {
         let from = position as u32;
         let open = nodes[position].open;
@@ -237,6 +245,15 @@ pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<TaskSt
             for path in paths.filter_map(|c| c.get(1)) {
                 touches.insert((from, clean_path(path.as_str())));
             }
+            for mention in &patterns.mentions {
+                for text in [issue.title.as_str(), body.as_str()] {
+                    for found in mention.captures_iter(text) {
+                        if let Some(id) = found.get(1).or(found.get(0)) {
+                            cites.insert((from, id.as_str().to_string()));
+                        }
+                    }
+                }
+            }
         }
 
         // A closed task is held by nothing, so its hold makes no node.
@@ -270,5 +287,6 @@ pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<TaskSt
         aliases,
         warnings,
         touches: touches.into_iter().collect(),
+        cites: cites.into_iter().collect(),
     })
 }
