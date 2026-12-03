@@ -1,0 +1,24 @@
+[package]
+name = "depwalk"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Walk a project's dependency graph and ask what blocks what in one call."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/turinga-dev/depwalk"
+readme = "README.md"
+keywords = ["dependency-graph", "issues", "planning", "agents", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
