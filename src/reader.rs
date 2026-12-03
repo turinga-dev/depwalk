@@ -175,6 +175,7 @@ pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<TaskSt
             title: issue.title.trim().to_string(),
             open: !issue.state.eq_ignore_ascii_case("closed"),
             owner,
+            labels: Vec::new(),
         });
     }
 
@@ -249,6 +250,7 @@ pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<TaskSt
                     title: hold.to_string(),
                     open: true,
                     owner: None,
+                    labels: Vec::new(),
                 });
                 (nodes.len() - 1) as u32
             });

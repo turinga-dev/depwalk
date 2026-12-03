@@ -132,7 +132,7 @@ pub fn impact_text(g: &Graph, path: &str, impact: &Impact, all: bool) -> String 
         out.push_str("no code outside it imports it\n");
     } else {
         // Counted by package, so a package with hundreds of files is one line.
-        let mut groups: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        let mut groups: BTreeMap<(String, bool), (usize, usize)> = BTreeMap::new();
         for &node in &impact.direct {
             let count = groups.entry(g.group_of(node)).or_default();
             *count = (count.0 + 1, count.1 + 1);
@@ -140,7 +140,7 @@ pub fn impact_text(g: &Graph, path: &str, impact: &Impact, all: bool) -> String 
         for &node in &impact.indirect {
             groups.entry(g.group_of(node)).or_default().0 += 1;
         }
-        let mut groups: Vec<(usize, (usize, usize))> = groups.into_iter().collect();
+        let mut groups: Vec<((String, bool), (usize, usize))> = groups.into_iter().collect();
         groups.sort_by(|a, b| (b.1 .1, b.1 .0).cmp(&(a.1 .1, a.1 .0)).then(a.0.cmp(&b.0)));
         let _ = writeln!(
             out,
@@ -153,11 +153,10 @@ pub fn impact_text(g: &Graph, path: &str, impact: &Impact, all: bool) -> String 
         } else {
             USERS_SHOWN.min(groups.len())
         };
-        for &(group, (total, direct)) in &groups[..shown] {
-            let id = &g.nodes[group].id;
-            // A Go package is one node; a Dart package is counted by its files.
-            let _ = if g.nodes[group].title == crate::graph::GO_PACKAGE {
-                writeln!(out, "  {id}{}", if direct > 0 { "  directly" } else { "" })
+        for ((id, one_node), (total, direct)) in &groups[..shown] {
+            // A Go package is one node; a Dart package or a directory is counted by its files.
+            let _ = if *one_node {
+                writeln!(out, "  {id}{}", if *direct > 0 { "  directly" } else { "" })
             } else {
                 writeln!(out, "  {id}  {total} files, {direct} directly")
             };

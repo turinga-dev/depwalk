@@ -10,7 +10,10 @@
 //!   between files.
 
 use crate::config::{Code, Config, Language};
-use crate::graph::{clean_path, CodeStage, Kind, Node, DART_FILE, DART_PACKAGE, GO_PACKAGE};
+use crate::graph::{
+    clean_path, CodeStage, Kind, Node, DART_FILE, DART_PACKAGE, GO_PACKAGE, PROTO_FILE,
+};
+use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -83,6 +86,47 @@ fn wanted(language: Language, name: &str) -> bool {
     match language {
         Language::Go => name.ends_with(".go") || name == "go.mod",
         Language::Dart => name.ends_with(".dart") || name == "pubspec.yaml",
+        Language::Proto => name.ends_with(".proto"),
+    }
+}
+
+/// How a generated file names the file it was made from, such as `// source: a/b.proto`.
+struct Headers {
+    patterns: Vec<Regex>,
+    roots: Vec<String>,
+    lines: usize,
+}
+
+impl Headers {
+    fn new(config: &Config) -> Result<Headers, String> {
+        let patterns = config
+            .generated
+            .header_patterns
+            .iter()
+            .map(|p| Regex::new(p).map_err(|e| format!("generated.header_patterns: {e}")))
+            .collect::<Result<_, _>>()?;
+        Ok(Headers {
+            patterns,
+            roots: config.generated.roots.clone(),
+            lines: config.generated.header_lines,
+        })
+    }
+
+    /// The path a file's header names, as written.
+    fn source_of<'a>(&self, text: &'a str) -> Option<&'a str> {
+        text.lines().take(self.lines).find_map(|line| {
+            let found = self.patterns.iter().find_map(|p| p.captures(line))?;
+            Some(found.get(1)?.as_str())
+        })
+    }
+
+    /// Where a header's path may be: under each root in turn, with `{dir}` standing for the
+    /// directory of the generated file.
+    fn candidates(&self, dir: &str, named: &str) -> Vec<String> {
+        self.roots
+            .iter()
+            .filter_map(|root| resolve(".", &format!("{}/{named}", root.replace("{dir}", dir))))
+            .collect()
     }
 }
 
@@ -107,7 +151,10 @@ pub fn fingerprint(config: &Config, root: &Path) -> Result<Option<String>, Strin
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     fnv64(&mut hash, env!("CARGO_PKG_VERSION").as_bytes());
     for entry in &config.code {
-        fnv64(&mut hash, format!("{entry:?}").as_bytes());
+        fnv64(
+            &mut hash,
+            format!("{entry:?}{:?}", config.generated).as_bytes(),
+        );
         for source in sources(entry, root)? {
             fnv64(&mut hash, source.path.as_bytes());
             fnv64(&mut hash, &source.size.to_le_bytes());
@@ -123,17 +170,32 @@ struct Found {
     /// By id, so the edges survive the sort that numbers the nodes.
     imports: BTreeSet<(String, String)>,
     missing: Vec<String>,
+    /// `(node, directory of the file, path its header names)`, joined to a node once every
+    /// entry is read, since the source may be read after the file generated from it.
+    made_from: Vec<(String, String, String)>,
 }
 
 impl Found {
-    fn node(&mut self, id: &str, kind: Kind, title: &str) {
+    fn node(&mut self, id: &str, kind: Kind, title: &str) -> &mut Node {
         self.nodes.entry(id.to_string()).or_insert_with(|| Node {
             id: id.to_string(),
             kind,
             title: title.to_string(),
             open: true,
             owner: None,
-        });
+            labels: Vec::new(),
+        })
+    }
+
+    /// Reads what every kind of source file may carry, whatever its language.
+    fn note(&mut self, headers: &Headers, node: &str, file: &str, text: &str) {
+        if let Some(named) = headers.source_of(text) {
+            self.made_from.push((
+                node.to_string(),
+                parent(file).to_string(),
+                named.to_string(),
+            ));
+        }
     }
 
     fn import(&mut self, from: &str, to: &str) {
@@ -153,12 +215,24 @@ pub fn scan(config: &Config, root: &Path) -> Result<Option<CodeStage>, String> {
     let Some(fingerprint) = fingerprint(config, root)? else {
         return Ok(None);
     };
+    let headers = Headers::new(config)?;
     let mut found = Found::default();
     for entry in &config.code {
         let sources = sources(entry, root)?;
         match entry.language {
-            Language::Go => scan_go(entry, &sources, &mut found)?,
-            Language::Dart => scan_dart(&sources, &mut found)?,
+            Language::Go => scan_go(entry, &sources, &headers, &mut found)?,
+            Language::Dart => scan_dart(&sources, &headers, &mut found)?,
+            Language::Proto => scan_proto(entry, &sources, &mut found)?,
+        }
+    }
+    // A header naming a file outside the checkout, such as a library's proto, joins nothing.
+    for (node, dir, named) in std::mem::take(&mut found.made_from) {
+        let source = headers
+            .candidates(&dir, &named)
+            .into_iter()
+            .find(|c| found.nodes.contains_key(c));
+        if let Some(source) = source {
+            found.import(&node, &source);
         }
     }
 
@@ -184,7 +258,12 @@ pub fn scan(config: &Config, root: &Path) -> Result<Option<CodeStage>, String> {
     }))
 }
 
-fn scan_go(entry: &Code, sources: &[Source], found: &mut Found) -> Result<(), String> {
+fn scan_go(
+    entry: &Code,
+    sources: &[Source],
+    headers: &Headers,
+    found: &mut Found,
+) -> Result<(), String> {
     let root = clean_path(&entry.path);
     let mod_file = join(&root, "go.mod");
     let Some(go_mod) = sources.iter().find(|s| s.path == mod_file) else {
@@ -205,7 +284,9 @@ fn scan_go(entry: &Code, sources: &[Source], found: &mut Found) -> Result<(), St
     }
     for file in files {
         let package = parent(&file.path);
-        for import in go_imports(&read(file)?) {
+        let text = read(file)?;
+        found.note(headers, package, &file.path, &text);
+        for import in go_imports(&text) {
             let inside = match import.strip_prefix(&module) {
                 Some("") => root.clone(),
                 Some(rest) if rest.starts_with('/') => join(&root, &rest[1..]),
@@ -224,7 +305,7 @@ fn scan_go(entry: &Code, sources: &[Source], found: &mut Found) -> Result<(), St
     Ok(())
 }
 
-fn scan_dart(sources: &[Source], found: &mut Found) -> Result<(), String> {
+fn scan_dart(sources: &[Source], headers: &Headers, found: &mut Found) -> Result<(), String> {
     // Package directory by package name, for `package:name/...` imports.
     let mut by_name: BTreeMap<String, String> = BTreeMap::new();
     let mut packages: BTreeSet<String> = BTreeSet::new();
@@ -268,7 +349,9 @@ fn scan_dart(sources: &[Source], found: &mut Found) -> Result<(), String> {
         }
     }
     for file in files {
-        for uri in dart_directives(&read(file)?) {
+        let text = read(file)?;
+        found.note(headers, &file.path, &file.path, &text);
+        for uri in dart_directives(&text) {
             let target = if let Some(rest) = uri.strip_prefix("package:") {
                 let Some((name, inside)) = rest.split_once('/') else {
                     continue;
@@ -297,6 +380,80 @@ fn scan_dart(sources: &[Source], found: &mut Found) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Each `.proto` file is a node that carries its service and call names. An import is
+/// written from the entry's path, the root the compiler is given.
+fn scan_proto(entry: &Code, sources: &[Source], found: &mut Found) -> Result<(), String> {
+    let root = clean_path(&entry.path);
+    for file in sources {
+        found.node(&file.path, Kind::File, PROTO_FILE);
+    }
+    for file in sources {
+        let proto = proto_outline(&read(file)?);
+        found.node(&file.path, Kind::File, PROTO_FILE).labels = proto.labels;
+        for import in proto.imports {
+            // An import that is not under the root comes from a library, not the checkout.
+            let target = join(&root, &import);
+            if found.nodes.contains_key(&target) {
+                found.import(&file.path, &target);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ProtoOutline {
+    pub imports: Vec<String>,
+    /// Each service as `Service`, each call as `Service.Call`.
+    pub labels: Vec<String>,
+}
+
+/// The imports, services and calls of a proto file. A word counts as `service` or `rpc`
+/// only when a name follows it, so a field called `rpc` is not a call.
+pub fn proto_outline(source: &str) -> ProtoOutline {
+    let mut scan = Scanner {
+        text: source.as_bytes(),
+        at: 0,
+        nested_comments: false,
+    };
+    let mut outline = ProtoOutline::default();
+    let mut service = String::new();
+    loop {
+        scan.skip_blank();
+        match scan.peek() {
+            None => return outline,
+            Some(b'"' | b'\'') => {
+                if scan.string().is_none() {
+                    return outline;
+                }
+            }
+            Some(b) if b.is_ascii_alphabetic() || b == b'_' => match scan.word() {
+                "import" => {
+                    scan.skip_blank();
+                    scan.word(); // `public` or `weak`
+                    scan.skip_blank();
+                    outline.imports.extend(scan.string());
+                }
+                keyword @ ("service" | "rpc") => {
+                    scan.skip_blank();
+                    let name = scan.word();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    if keyword == "service" {
+                        service = name.to_string();
+                        outline.labels.push(service.clone());
+                    } else {
+                        outline.labels.push(format!("{service}.{name}"));
+                    }
+                }
+                _ => {}
+            },
+            Some(_) => scan.at += 1,
+        }
+    }
 }
 
 /// A relative URI from a directory, with `.` and `..` worked out. `None` if it leaves the root.

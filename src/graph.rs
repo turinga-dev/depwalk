@@ -15,6 +15,7 @@ pub const SNAPSHOT_VERSION: u32 = 2;
 pub const GO_PACKAGE: &str = "go package";
 pub const DART_PACKAGE: &str = "dart package";
 pub const DART_FILE: &str = "dart file";
+pub const PROTO_FILE: &str = "proto file";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -47,6 +48,9 @@ pub struct Node {
     pub open: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Other names a query may find the node by, such as the calls a proto file declares.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
 }
 
 /// What the task readers found.
@@ -257,8 +261,9 @@ impl Graph {
         found
     }
 
-    /// A Go package holds only the files directly in its directory; a Dart package holds
-    /// everything beneath it.
+    /// The package a Go or Dart path sits in. A Go package holds only the `.go` files
+    /// directly in its directory; a Dart package holds everything beneath it that is a
+    /// `.dart` file or a directory. Any other path sits in no package.
     fn package_holding(&self, path: &str) -> Option<usize> {
         let mut parents = path.rmatch_indices('/').map(|(at, _)| &path[..at]);
         let direct = parents.next()?;
@@ -268,18 +273,45 @@ impl Graph {
                 .copied()
                 .filter(|&n| self.nodes[n].title == title)
         };
-        is(direct, GO_PACKAGE)
-            .or_else(|| is(direct, DART_PACKAGE))
-            .or_else(|| parents.find_map(|dir| is(dir, DART_PACKAGE)))
-            .or_else(|| is(".", DART_PACKAGE))
+        let name = &path[direct.len() + 1..];
+        if name.ends_with(".go") {
+            return is(direct, GO_PACKAGE);
+        }
+        if name.ends_with(".dart") || !name.contains('.') {
+            return is(direct, DART_PACKAGE)
+                .or_else(|| parents.find_map(|dir| is(dir, DART_PACKAGE)))
+                .or_else(|| is(".", DART_PACKAGE).filter(|_| name.ends_with(".dart")));
+        }
+        None
     }
 
-    /// The package a code node is counted under: itself, or the package its file sits in.
-    pub fn group_of(&self, node: usize) -> usize {
-        match self.nodes[node].kind {
-            Kind::File => self.package_holding(&self.nodes[node].id).unwrap_or(node),
-            _ => node,
+    /// What a code node is counted under in an answer, and whether that is a single node: a
+    /// Go package is itself, a Dart file its package, and any other file its directory.
+    pub fn group_of(&self, node: usize) -> (String, bool) {
+        let n = &self.nodes[node];
+        if n.kind != Kind::File {
+            return (n.id.clone(), n.title == GO_PACKAGE);
         }
+        let holding = Some(&n.title).filter(|t| *t == DART_FILE);
+        let package = holding.and_then(|_| self.package_holding(&n.id));
+        let directory = || {
+            n.id.rsplit_once('/')
+                .map_or(".", |(dir, _)| dir)
+                .to_string()
+        };
+        (
+            package.map_or_else(directory, |p| self.nodes[p].id.clone()),
+            false,
+        )
+    }
+
+    /// The nodes that carry a label: `Service`, `Service.Call`, or `Call` alone.
+    pub fn labelled(&self, name: &str) -> Vec<usize> {
+        let call = format!(".{name}");
+        let carries = |n: &Node| n.labels.iter().any(|l| l == name || l.ends_with(&call));
+        (0..self.nodes.len())
+            .filter(|&i| carries(&self.nodes[i]))
+            .collect()
     }
 
     pub fn count(&self, kind: Kind) -> usize {

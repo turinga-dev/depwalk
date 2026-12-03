@@ -20,6 +20,8 @@ pub struct Config {
     /// One entry per body of code to read. Without any, the graph holds tasks only.
     #[serde(default)]
     pub code: Vec<Code>,
+    #[serde(default)]
+    pub generated: Generated,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -27,6 +29,8 @@ pub struct Config {
 pub enum Language {
     Go,
     Dart,
+    /// Protocol Buffers files: each file is a node and an import is an edge.
+    Proto,
 }
 
 /// Code whose imports become edges.
@@ -201,4 +205,39 @@ pub fn find(start: &Path) -> Option<PathBuf> {
         .ancestors()
         .map(|dir| dir.join(FILE_NAME))
         .find(|path| path.is_file())
+}
+
+/// How generated code names the file it was made from. The code that imports generated
+/// code then depends on that source too, such as a proto file or a file of SQL queries.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Generated {
+    /// Matched against each of a file's first lines; the first capture group is the path of
+    /// the source. None by default, so no file is treated as generated.
+    #[serde(default)]
+    pub header_patterns: Vec<String>,
+    /// Where that path may start from, tried in order. `{dir}` stands for the directory of
+    /// the generated file.
+    #[serde(default = "default_generated_roots")]
+    pub roots: Vec<String>,
+    /// How many lines from the top of a file are looked at.
+    #[serde(default = "default_header_lines")]
+    pub header_lines: usize,
+}
+
+fn default_generated_roots() -> Vec<String> {
+    vec![".".into()]
+}
+fn default_header_lines() -> usize {
+    12
+}
+
+impl Default for Generated {
+    fn default() -> Self {
+        Generated {
+            header_patterns: Vec::new(),
+            roots: default_generated_roots(),
+            header_lines: default_header_lines(),
+        }
+    }
 }

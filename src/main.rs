@@ -197,7 +197,11 @@ fn run(args: &Args) -> Result<(), String> {
                             "the graph holds no code; add a [[code]] entry to depwalk.toml".into(),
                         );
                     }
-                    let targets = g.code_at(path);
+                    // A name that is no path may be a label, such as a call in a proto file.
+                    let mut targets = g.code_at(path);
+                    if targets.is_empty() {
+                        targets = g.labelled(path);
+                    }
                     if targets.is_empty() {
                         return Err(format!("{path} names no code in the graph"));
                     }

@@ -56,6 +56,11 @@ With a `[[code]]` entry in `depwalk.toml`, depwalk also reads source files. It w
 |---|---|---|
 | Go | Each directory with `.go` files is a package. | An import of a path inside the module named in `go.mod`. |
 | Dart | Each directory with `pubspec.yaml` is a package; each `.dart` file under it is a file. | An `import`, `export` or `part` of a file in the checkout, by relative path or `package:` name, with every branch of a conditional import. |
+| Proto | Each `.proto` file is a file that carries the names of its services and calls. | An `import` of another proto file under the entry's path. |
+
+**Generated code.** A generated file names its source in a header comment, such as `// source: shop/v1/orders.proto`. With the header patterns in `[generated]`, that line becomes an edge from the generated file (for Go, from its package) to the source. A change to a proto file then reaches the code generated from it and everything that imports that code. Go is counted by package and Dart by file, so the Go side is the coarser one: a package that holds the code of several proto files depends on all of them.
+
+**Lookup by name.** `depwalk impact PlaceOrder` finds the proto file that declares that call. A service name, or `Service.Call`, works too.
 
 A task joins the code through the paths in its **May touch** line: a file, a directory (everything under it), a Go file (its package), or a file not written yet (the package it will sit in).
 
@@ -127,6 +132,17 @@ exclude = ["build", "node_modules"]  # directory names not read; dot-directories
 [[code]]
 language = "dart"
 path = "."                    # Dart: a directory above every pubspec.yaml to read
+
+[[code]]
+language = "proto"
+path = "proto"                # Proto: the root that imports are written from
+
+[generated]
+# Matched against each of a file's first lines; group 1 is the path of its source.
+header_patterns = []          # e.g. ['^//\s*[Ss]ource: (\S+)', '^// Generated from (\S+)\.$']
+# Where that path may start from, tried in order. {dir} is the generated file's directory.
+roots = ["."]                 # e.g. ["proto", "{dir}/../queries"]
+header_lines = 12             # how many lines from the top are looked at
 ```
 
 If the tasks cannot be re-read, for example offline, a query answers from the last build and says so; the footer shows its age.
