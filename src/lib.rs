@@ -5,12 +5,14 @@
 //! - [`graph`] holds the snapshot format and the in-memory graph;
 //! - [`query`] answers questions on an in-memory graph;
 //! - [`config`] and [`reader`] turn a project's sources into a snapshot;
-//! - [`render`] prints answers as text or JSON.
+//! - [`render`] prints answers as text or JSON;
+//! - [`find`] searches the documents as they are on disk, without a graph.
 //!
 //! A long-running server can later hold a [`graph::Graph`] and call [`query`] directly.
 
 pub mod code;
 pub mod config;
+pub mod find;
 pub mod graph;
 pub mod query;
 pub mod reader;

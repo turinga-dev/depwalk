@@ -26,6 +26,8 @@ pub struct Config {
     pub sql: Sql,
     #[serde(default)]
     pub cite: Cite,
+    #[serde(default)]
+    pub find: Find,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -304,6 +306,19 @@ pub struct Cite {
     /// One per kind of entry.
     #[serde(default)]
     pub kind: Vec<CiteKind>,
+}
+
+/// What `depwalk find` searches.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Find {
+    /// Directories whose `.md` files, at any depth, are searched, and single files. When
+    /// empty, the `cite.documents` are searched, without the `cite.exclude` directories.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Directory names under `paths` that are not searched.
+    #[serde(default)]
+    pub exclude: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
