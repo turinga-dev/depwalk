@@ -11,8 +11,8 @@
 
 use crate::config::{Cite, Code, Config, Language, Sql};
 use crate::graph::{
-    clean_path, CodeStage, Kind, Node, DART_FILE, DART_PACKAGE, DOCUMENT, GO_PACKAGE, PROTO_FILE,
-    SQL_QUERY_FILE, TABLE,
+    clean_path, CodeStage, Kind, Node, DART_FILE, DART_PACKAGE, DOCUMENT, FUNCTION, GO_PACKAGE,
+    PROTO_FILE, SQL_QUERY_FILE, TABLE,
 };
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -744,9 +744,12 @@ enum SqlToken {
     /// A name or keyword in lower case, without quotes or a schema in front.
     Word(String),
     Mark(u8),
+    /// The text between `$$ … $$` or `$tag$ … $tag$`: the body of a function.
+    Body(String),
 }
 
-/// SQL as words and punctuation, with comments, strings and dollar-quoted bodies left out.
+/// SQL as words and punctuation, with comments and strings left out and each dollar-quoted
+/// body kept whole.
 fn sql_tokens(source: &str) -> Vec<SqlToken> {
     let text = source.as_bytes();
     let mut tokens = Vec::new();
@@ -773,7 +776,7 @@ fn sql_tokens(source: &str) -> Vec<SqlToken> {
             }
             at += 1;
         } else if byte == b'$' {
-            // $$ … $$ or $tag$ … $tag$: a function body, which is not read.
+            // $$ … $$ or $tag$ … $tag$: a function body, kept as one token.
             let tag_end = text[at + 1..].iter().position(|&b| b == b'$');
             let tag = tag_end.map(|end| &text[at..at + end + 2]);
             let is_tag = tag.is_some_and(|t| {
@@ -785,6 +788,10 @@ fn sql_tokens(source: &str) -> Vec<SqlToken> {
                 Some(tag) => {
                     let body = at + tag.len();
                     let close = text[body..].windows(tag.len()).position(|w| w == tag);
+                    let end = close.map_or(text.len(), |c| body + c);
+                    tokens.push(SqlToken::Body(
+                        String::from_utf8_lossy(&text[body..end]).into_owned(),
+                    ));
                     at = close.map_or(text.len(), |c| body + c + tag.len());
                 }
                 None => at += 1,
@@ -836,10 +843,53 @@ fn word(tokens: &[SqlToken], at: usize) -> Option<&str> {
     }
 }
 
-/// Applies a migration's `CREATE TABLE`, `DROP TABLE` and `ALTER TABLE … RENAME TO` to the
-/// tables known so far. `file` is recorded as where a new table was created.
-pub fn apply_migration(source: &str, file: &str, tables: &mut BTreeMap<String, String>) {
+/// A function or procedure of the database, as its last definition left it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Routine {
+    /// The migration that defined it last.
+    pub defined: String,
+    /// The dollar-quoted body of that definition, or nothing when it has none.
+    pub body: String,
+}
+
+/// What the migrations read so far leave in the database. Functions are known by name
+/// alone, so two that differ only in their arguments are one.
+#[derive(Clone, Debug, Default)]
+pub struct Schema {
+    /// Each table with the migration that created it.
+    pub tables: BTreeMap<String, String>,
+    pub functions: BTreeMap<String, Routine>,
+}
+
+/// The token after a parenthesised group that starts at `at`, or `at` when none starts there.
+fn after_group(tokens: &[SqlToken], at: usize) -> usize {
+    if tokens.get(at) != Some(&SqlToken::Mark(b'(')) {
+        return at;
+    }
+    let mut depth = 0usize;
+    for (step, token) in tokens[at..].iter().enumerate() {
+        match token {
+            SqlToken::Mark(b'(') => depth += 1,
+            SqlToken::Mark(b')') => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return at + step + 1;
+        }
+    }
+    tokens.len()
+}
+
+fn is_routine(word: Option<&str>) -> bool {
+    matches!(word, Some("function" | "procedure"))
+}
+
+/// Applies a migration's `CREATE`, `DROP` and `ALTER … RENAME TO` of tables, functions and
+/// procedures to what is known so far. `file` is recorded as where a table was created or a
+/// function was last defined.
+pub fn apply_migration(source: &str, file: &str, schema: &mut Schema) {
     let tokens = sql_tokens(source);
+    let Schema { tables, functions } = schema;
     let skip = |mut at: usize, words: &[&str]| {
         while word(&tokens, at).is_some_and(|w| words.contains(&w)) {
             at += 1;
@@ -851,8 +901,35 @@ pub fn apply_migration(source: &str, file: &str, tables: &mut BTreeMap<String, S
             Some("create") => {
                 let table = skip(
                     at + 1,
-                    &["global", "local", "temporary", "temp", "unlogged"],
+                    &[
+                        "global",
+                        "local",
+                        "temporary",
+                        "temp",
+                        "unlogged",
+                        "or",
+                        "replace",
+                    ],
                 );
+                if is_routine(word(&tokens, table)) {
+                    if let Some(name) = word(&tokens, table + 1) {
+                        // The body is the first dollar-quoted text of the statement.
+                        let body = tokens[table + 1..]
+                            .iter()
+                            .take_while(|t| **t != SqlToken::Mark(b';'))
+                            .find_map(|t| match t {
+                                SqlToken::Body(body) => Some(body.clone()),
+                                _ => None,
+                            });
+                        functions.insert(
+                            name.to_string(),
+                            Routine {
+                                defined: file.to_string(),
+                                body: body.unwrap_or_default(),
+                            },
+                        );
+                    }
+                }
                 if word(&tokens, table) == Some("table") {
                     if let Some(name) = word(&tokens, skip(table + 1, &["if", "not", "exists"])) {
                         tables
@@ -869,6 +946,30 @@ pub fn apply_migration(source: &str, file: &str, tables: &mut BTreeMap<String, S
                         break;
                     }
                     name += 2;
+                }
+            }
+            Some("drop") if is_routine(word(&tokens, at + 1)) => {
+                let mut name = skip(at + 2, &["if", "exists"]);
+                while let Some(function) = word(&tokens, name) {
+                    functions.remove(function);
+                    let next = after_group(&tokens, name + 1);
+                    if tokens.get(next) != Some(&SqlToken::Mark(b',')) {
+                        break;
+                    }
+                    name = next + 1;
+                }
+            }
+            Some("alter") if is_routine(word(&tokens, at + 1)) => {
+                let name = skip(at + 2, &["if", "exists"]);
+                let next = after_group(&tokens, name + 1);
+                let renamed =
+                    word(&tokens, next) == Some("rename") && word(&tokens, next + 1) == Some("to");
+                if let (true, Some(old), Some(new)) =
+                    (renamed, word(&tokens, name), word(&tokens, next + 2))
+                {
+                    if let Some(routine) = functions.remove(old) {
+                        functions.insert(new.to_string(), routine);
+                    }
                 }
             }
             Some("alter") if word(&tokens, at + 1) == Some("table") => {
@@ -927,8 +1028,29 @@ pub fn tables_used(source: &str, known: &BTreeMap<String, String>) -> BTreeSet<S
     used
 }
 
-/// Tables from the migrations, then a node for each file of queries with an edge to every
-/// table it uses.
+/// The known functions that SQL calls: each name with an opening parenthesis after it,
+/// except where the statement defines, drops or alters that function.
+pub fn functions_called(source: &str, known: &BTreeMap<String, Routine>) -> BTreeSet<String> {
+    let tokens = sql_tokens(source);
+    let mut called = BTreeSet::new();
+    for at in 0..tokens.len() {
+        let Some(name) = word(&tokens, at) else {
+            continue;
+        };
+        let named_only = at > 0 && is_routine(word(&tokens, at - 1));
+        if !named_only
+            && tokens.get(at + 1) == Some(&SqlToken::Mark(b'('))
+            && known.contains_key(name)
+        {
+            called.insert(name.to_string());
+        }
+    }
+    called
+}
+
+/// Tables and functions from the migrations, then a node for each file of queries. A query
+/// file, and the body of a function, gets an edge to every table it uses and every function
+/// it calls.
 fn scan_sql(config: &Sql, sources: Vec<&Source>, found: &mut Found) -> Result<(), String> {
     if sources.is_empty() {
         return Ok(());
@@ -942,7 +1064,7 @@ fn scan_sql(config: &Sql, sources: Vec<&Source>, found: &mut Found) -> Result<()
         .collect();
     let is_migration = |path: &str| roots.iter().any(|root| path.starts_with(root.as_str()));
 
-    let mut tables: BTreeMap<String, String> = BTreeMap::new();
+    let mut schema = Schema::default();
     for file in sources
         .iter()
         .filter(|s| is_migration(&s.path) && !s.path.ends_with(".down.sql"))
@@ -951,20 +1073,40 @@ fn scan_sql(config: &Sql, sources: Vec<&Source>, found: &mut Found) -> Result<()
         let up = stop
             .find(&text)
             .map_or(text.as_str(), |m| &text[..m.start()]);
-        apply_migration(up, &file.path, &mut tables);
+        apply_migration(up, &file.path, &mut schema);
     }
-    for (table, created) in &tables {
+    let Schema { tables, functions } = &schema;
+    for (table, created) in tables {
         found.node(
             &format!("table:{table}"),
             Kind::Table,
             &format!("{TABLE}, created in {created}"),
         );
     }
+    for (function, routine) in functions {
+        found.node(
+            &format!("function:{function}"),
+            Kind::Function,
+            &format!("{FUNCTION}, defined in {}", routine.defined),
+        );
+    }
+    let uses = |found: &mut Found, from: &str, sql: &str| {
+        for table in tables_used(sql, tables) {
+            found.import(from, &format!("table:{table}"));
+        }
+        for function in functions_called(sql, functions) {
+            let to = format!("function:{function}");
+            if to != from {
+                found.import(from, &to);
+            }
+        }
+    };
+    for (function, routine) in functions {
+        uses(found, &format!("function:{function}"), &routine.body);
+    }
     for file in sources.iter().filter(|s| !is_migration(&s.path)) {
         found.node(&file.path, Kind::File, SQL_QUERY_FILE);
-        for table in tables_used(&read(file)?, &tables) {
-            found.import(&file.path, &format!("table:{table}"));
-        }
+        uses(found, &file.path, &read(file)?);
     }
     Ok(())
 }
