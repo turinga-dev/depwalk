@@ -30,6 +30,7 @@ graph: 120 tasks (64 open), 9 external, built 2 min ago
 | `depwalk deps <node>` | What the node waits on, down to the root cause. |
 | `depwalk blocks <node>` | The open tasks that wait on the node, directly and further down. |
 | `depwalk blockers` | Where each owner's tasks stand, and the external dependencies ranked by how many open tasks each holds up. |
+| `depwalk find <words>` | The lines of the project's documents that say the words, each with its file, line and the headings above it. |
 | `depwalk impact <path>` | The code that imports a file, package or directory, directly and further down, and the open tasks that may change it or the code using it. Also takes a call, a table, a database function or a specification entry by name. |
 
 A node is an issue number (`214` or `#214`), an alias, or a hold id as the other commands print it (`hold:D-7`, or `D-7`). `impact` takes a path from the project root.
@@ -66,6 +67,8 @@ With a `[[code]]` entry in `depwalk.toml`, depwalk also reads source files. It w
 
 **Lookup by name.** `depwalk impact PlaceOrder` finds the proto file that declares that call. A service name, or `Service.Call`, works too, and so does the name of a table or a database function: `depwalk impact orders`.
 
+**Finding by words.** `depwalk find refund deposit` lists the lines of the documents that say every word, in any letter case, as `file:line` with the headings the line sits under, without the document's title. A word also counts for a line when a heading above it says the word and the line says another of the words, so a rule is found under its section's name. Quote a phrase to keep it together: `depwalk find "within five days"`. Headings come first, then the lines that say the most words themselves. When no line says every word, the lines that say the most of them are listed and the answer says so. The documents are read from disk at the moment of the question: `find` uses no snapshot and no network, so it always matches the checkout. It searches the `[find]` paths, or the `[cite]` documents when none are given.
+
 A task joins the code through the paths in its **May touch** line: a file, a directory (everything under it), a Go file (its package), or a file not written yet (the package it will sit in).
 
 The code part of the snapshot is rebuilt whenever a source file is added, removed or changed, so an `impact` answer always matches the checkout. This needs no network.
@@ -75,7 +78,7 @@ The code part of the snapshot is rebuilt whenever a source file is added, remove
 | `--json` | Prints JSON. |
 | `--fresh` | Rebuilds the snapshot before answering. |
 | `--owner <name>` | `blockers`: counts only this owner's tasks. |
-| `--all` | `blockers` and `impact`: lists everything, not only the first lines. |
+| `--all` | `blockers`, `impact` and `find`: lists everything, not only the first lines. |
 | `--config <file>` | Uses this config file. |
 | `--from <file>` | Builds from a saved `gh issue list --json number,title,body,state` file, without calling GitHub. |
 
@@ -155,6 +158,11 @@ queries = ["backend"]            # every other .sql file under these is a file o
 # A migration is read up to the first line that matches, so what undoes it is not applied.
 # Files named *.down.sql are never read.
 migration_stop = '^--\s*\+goose\s+Down'
+
+# What `depwalk find` searches. With no paths, the [cite] documents are searched.
+[find]
+paths = ["docs", "README.md"]  # directories of .md files, and single files
+exclude = ["archive"]          # directory names under them that are not searched
 
 # Entries of the specifications and where they are mentioned. Nothing is read by default.
 [cite]

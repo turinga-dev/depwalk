@@ -1,6 +1,6 @@
 use depwalk::config::{self, Config};
 use depwalk::graph::{Graph, Snapshot, TaskStage};
-use depwalk::{code, query, reader, render};
+use depwalk::{code, find, query, reader, render};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,6 +18,8 @@ commands:
                    tasks that may change it or the code using it
   blockers         where each owner's tasks stand, and the external dependencies ranked
                    by how many open tasks each holds up
+  find <words>     the lines of the project's documents that say the words, each with
+                   its file, line and headings; quote a phrase to keep it together
 
 a node is an issue number (1021 or #1021), an alias from depwalk.toml, or a hold id
 (hold:D-32) as the other commands print it.
@@ -26,7 +28,7 @@ options:
   --config <file>  default: depwalk.toml in this directory or one above it
   --from <file>    build from a saved `gh issue list --json number,title,body,state` file
   --owner <name>   blockers: count only this owner's tasks
-  --all            blockers and impact: list everything, not only the first lines
+  --all            blockers, impact and find: list everything, not only the first lines
   --fresh          rebuild the snapshot before answering
   --json           print JSON
   --version        print the version
@@ -36,6 +38,8 @@ options:
 struct Args {
     command: String,
     node: Option<String>,
+    /// The words after the first, which only `find` takes.
+    more: Vec<String>,
     config: Option<PathBuf>,
     from: Option<PathBuf>,
     owner: Option<String>,
@@ -66,7 +70,8 @@ fn parse_args(raw: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut words = words.into_iter();
     args.command = words.next().unwrap_or_else(|| "help".to_string());
     args.node = words.next();
-    if let Some(extra) = words.next() {
+    args.more = words.collect();
+    if let Some(extra) = args.more.first().filter(|_| args.command != "find") {
         return Err(format!("unexpected argument {extra}"));
     }
     Ok(args)
@@ -151,7 +156,7 @@ fn load_graph(args: &Args, config: &Config, dir: &Path, force: bool) -> Result<G
     Ok(Graph::new(snapshot))
 }
 
-fn find(g: &Graph, args: &Args) -> Result<usize, String> {
+fn find_node(g: &Graph, args: &Args) -> Result<usize, String> {
     let name = args
         .node
         .as_deref()
@@ -186,6 +191,16 @@ fn run(args: &Args) -> Result<(), String> {
             }
             println!("{}", render::footer(&g, now()));
         }
+        "find" => {
+            let (config, dir) = load_config(args)?;
+            let words: Vec<String> = args.node.iter().chain(&args.more).cloned().collect();
+            let found = find::search(&config, &dir, &words)?;
+            if args.json {
+                println!("{}", find::json(&found));
+            } else {
+                print!("{}", find::text(&found, args.all));
+            }
+        }
         "deps" | "blocks" | "blockers" | "impact" => {
             let (config, dir) = load_config(args)?;
             let g = load_graph(args, &config, &dir, false)?;
@@ -217,13 +232,13 @@ fn run(args: &Args) -> Result<(), String> {
                     print(args, &g, text, render::impact_json(&g, path, &impact));
                 }
                 "deps" => {
-                    let node = find(&g, args)?;
+                    let node = find_node(&g, args)?;
                     let (tree, roots) = (query::deps_tree(&g, node), query::roots(&g, node));
                     let text = render::deps_text(&g, node, &tree, &roots);
                     print(args, &g, text, render::deps_json(&g, node, &tree, &roots));
                 }
                 "blocks" => {
-                    let node = find(&g, args)?;
+                    let node = find_node(&g, args)?;
                     let blocked = query::blocks(&g, node);
                     let text = render::blocks_text(&g, node, &blocked);
                     print(args, &g, text, render::blocks_json(&g, node, &blocked));

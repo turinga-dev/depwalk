@@ -242,6 +242,35 @@ fn read(source: &Source) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// The documents `find` searches, each with its path and text, in a fixed order.
+pub fn documents(config: &Config, root: &Path) -> Result<Vec<(String, String)>, String> {
+    let (paths, exclude) = if config.find.paths.is_empty() {
+        (&config.cite.documents, &config.cite.exclude)
+    } else {
+        (&config.find.paths, &config.find.exclude)
+    };
+    let mut found: Vec<(String, String)> = Vec::new();
+    for path in paths {
+        let clean = clean_path(path);
+        let file = root.join(&clean);
+        if file.is_file() {
+            let bytes = std::fs::read(&file).map_err(|e| format!("{clean}: {e}"))?;
+            found.push((clean, String::from_utf8_lossy(&bytes).into_owned()));
+            continue;
+        }
+        let entry = Code {
+            language: Language::Markdown,
+            path: path.clone(),
+            exclude: exclude.clone(),
+        };
+        for source in sources(&entry, root)? {
+            let text = read(&source)?;
+            found.push((source.path, text));
+        }
+    }
+    Ok(found)
+}
+
 /// Reads every configured language. `None` when no code is configured.
 pub fn scan(config: &Config, root: &Path) -> Result<Option<CodeStage>, String> {
     let Some(fingerprint) = fingerprint(config, root)? else {
