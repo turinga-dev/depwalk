@@ -470,6 +470,79 @@ fn a_table_change_reaches_its_queries_and_their_users() {
     );
 }
 
+/// Functions the migrations define, replace, drop and rename, and a file of queries that
+/// calls one.
+const FUNCTIONS: &[(&str, &str)] = &[
+    ("backend/migrations/0004_functions.sql", "-- +goose Up\nCREATE FUNCTION order_total(target uuid) RETURNS int AS $$ SELECT count(*) FROM order_lines WHERE order_id = target $$ LANGUAGE sql;\nCREATE FUNCTION order_summary(target uuid) RETURNS int AS $$ SELECT 0 $$ LANGUAGE sql;\nCREATE FUNCTION gone(a int, b int) RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;\nCREATE FUNCTION old_name() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;\nREVOKE ALL ON FUNCTION order_total(uuid) FROM PUBLIC;\n"),
+    ("backend/migrations/0005_summary.sql", "-- +goose Up\nCREATE OR REPLACE FUNCTION public.order_summary(target uuid) RETURNS int LANGUAGE sql AS $fn$ SELECT order_total(target) $fn$;\nDROP FUNCTION IF EXISTS gone(int, int);\nALTER FUNCTION old_name() RENAME TO new_name;\n\n-- +goose Down\nDROP FUNCTION order_summary(uuid);\n"),
+    ("backend/internal/orders/queries/totals.sql", "-- name: Summary :one\nSELECT * FROM order_summary($1);\n-- new_name()\n"),
+];
+
+#[test]
+fn a_function_is_a_node_between_its_tables_and_its_callers() {
+    let files: Vec<_> = CONTRACT
+        .iter()
+        .chain(DATABASE)
+        .chain(FUNCTIONS)
+        .copied()
+        .collect();
+    let project = Project::new("functions", &files);
+    let g = database_graph(&project);
+    assert!(g.warnings.is_empty(), "{:?}", g.warnings);
+    let functions: Vec<&str> = g
+        .nodes
+        .iter()
+        .filter(|n| n.kind == Kind::Function)
+        .map(|n| n.id.as_str())
+        .collect();
+    assert_eq!(
+        functions,
+        [
+            "function:new_name",
+            "function:order_summary",
+            "function:order_total",
+            "function:touch"
+        ],
+        "created, replaced, dropped and renamed in order"
+    );
+    let summary = &g.nodes[g.code_at("function:order_summary")[0]];
+    assert_eq!(
+        summary.title,
+        "function, defined in backend/migrations/0005_summary.sql"
+    );
+
+    let total = query::impact(&g, &g.code_at("function:order_total"));
+    assert_eq!(
+        ids(&g, &total.direct),
+        ["function:order_summary"],
+        "called in the body the function has now; naming it in REVOKE is no call"
+    );
+    assert_eq!(
+        ids(&g, &total.indirect),
+        ["backend/internal/orders/queries/totals.sql"]
+    );
+
+    let renamed = query::impact(&g, &g.code_at("function:new_name"));
+    assert!(
+        renamed.direct.is_empty(),
+        "a call in a comment is no call: {:?}",
+        ids(&g, &renamed.direct)
+    );
+
+    let lines = query::impact(&g, &g.code_at("table:order_lines"));
+    assert_eq!(
+        ids(&g, &lines.direct),
+        [
+            "backend/internal/orders/queries/orders.sql",
+            "function:order_total"
+        ],
+        "a table reaches the function whose body reads it"
+    );
+    assert!(ids(&g, &lines.indirect)
+        .iter()
+        .any(|id| id == "backend/internal/orders/queries/totals.sql"));
+}
+
 /// Two specifications, a note, an archived note, and code that mentions their entries.
 const PRODUCT: &[(&str, &str)] = &[
     ("docs/brd.md", "# Requirements\n\n| ID | Requirement |\n|---|---|\n| F-C-01 | **Place an order.** From the checkout (S-02). See F-C-02. |\n| F-C-02 | **Cancel an order.** Within an hour. |\n"),

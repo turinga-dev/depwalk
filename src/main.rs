@@ -198,13 +198,16 @@ fn run(args: &Args) -> Result<(), String> {
                         );
                     }
                     // A name that is no path may be a label, such as a call in a proto file,
-                    // or a table.
+                    // a table, or a function of the database.
                     let mut targets = g.code_at(path);
                     if targets.is_empty() {
                         targets = g.labelled(path);
                     }
                     if targets.is_empty() {
                         targets = g.code_at(&format!("table:{}", path.to_lowercase()));
+                    }
+                    if targets.is_empty() {
+                        targets = g.code_at(&format!("function:{}", path.to_lowercase()));
                     }
                     if targets.is_empty() {
                         return Err(format!("{path} names no code in the graph"));

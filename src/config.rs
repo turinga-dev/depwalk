@@ -257,11 +257,13 @@ impl Default for Generated {
 #[serde(deny_unknown_fields)]
 pub struct Sql {
     /// Directories of migration files, read in name order. `CREATE TABLE`, `DROP TABLE` and
-    /// `ALTER TABLE … RENAME TO` leave the tables that exist now; each is a node.
+    /// `ALTER TABLE … RENAME TO` leave the tables that exist now; each is a node. So is each
+    /// function or procedure that `CREATE`, `DROP` and `ALTER … RENAME TO` leave.
     #[serde(default)]
     pub migrations: Vec<String>,
     /// Directories whose other `.sql` files, at any depth, are files of queries. A query
-    /// file uses each table it names after FROM, JOIN, INTO or UPDATE.
+    /// file uses each table it names after FROM, JOIN, INTO or UPDATE, and each function it
+    /// calls.
     #[serde(default)]
     pub queries: Vec<String>,
     /// A migration is read up to the first line that matches, so the statements that undo

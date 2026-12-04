@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::path::Path;
 
 /// Raised when the snapshot layout changes, so an old file is rebuilt instead of misread.
-pub const SNAPSHOT_VERSION: u32 = 3;
+pub const SNAPSHOT_VERSION: u32 = 4;
 
 pub const GO_PACKAGE: &str = "go package";
 pub const DART_PACKAGE: &str = "dart package";
@@ -18,6 +18,7 @@ pub const DART_FILE: &str = "dart file";
 pub const PROTO_FILE: &str = "proto file";
 pub const SQL_QUERY_FILE: &str = "sql query file";
 pub const TABLE: &str = "table";
+pub const FUNCTION: &str = "function";
 pub const DOCUMENT: &str = "document";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +32,8 @@ pub enum Kind {
     Package,
     /// A database table.
     Table,
+    /// A function or procedure stored in the database.
+    Function,
     /// An entry of a specification, such as a requirement or a screen.
     Spec,
     /// One source file.
@@ -39,7 +42,10 @@ pub enum Kind {
 
 impl Kind {
     pub fn is_code(self) -> bool {
-        matches!(self, Kind::Package | Kind::File | Kind::Table | Kind::Spec)
+        matches!(
+            self,
+            Kind::Package | Kind::File | Kind::Table | Kind::Function | Kind::Spec
+        )
     }
 }
 

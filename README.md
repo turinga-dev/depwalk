@@ -2,7 +2,7 @@
 
 Walk a project's dependency graph and ask what blocks what in one call.
 
-**Status: early.** Level one, the task graph, works, and so does the first part of level two: Go and Dart imports at package and file level, proto files with the code generated from them, database tables with the queries that use them, and the requirements and screens that code and tasks mention. depwalk is being built for one project first and will be opened up for wider use once it has proved itself there. Commands, the config file and the snapshot format may still change.
+**Status: early.** Level one, the task graph, works, and so does the first part of level two: Go and Dart imports at package and file level, proto files with the code generated from them, database tables and functions with the queries that use them, and the requirements and screens that code and tasks mention. depwalk is being built for one project first and will be opened up for wider use once it has proved itself there. Commands, the config file and the snapshot format may still change.
 
 ## What it does
 
@@ -30,7 +30,7 @@ graph: 120 tasks (64 open), 9 external, built 2 min ago
 | `depwalk deps <node>` | What the node waits on, down to the root cause. |
 | `depwalk blocks <node>` | The open tasks that wait on the node, directly and further down. |
 | `depwalk blockers` | Where each owner's tasks stand, and the external dependencies ranked by how many open tasks each holds up. |
-| `depwalk impact <path>` | The code that imports a file, package or directory, directly and further down, and the open tasks that may change it or the code using it. Also takes a call, a table or a specification entry by name. |
+| `depwalk impact <path>` | The code that imports a file, package or directory, directly and further down, and the open tasks that may change it or the code using it. Also takes a call, a table, a database function or a specification entry by name. |
 
 A node is an issue number (`214` or `#214`), an alias, or a hold id as the other commands print it (`hold:D-7`, or `D-7`). `impact` takes a path from the project root.
 
@@ -60,11 +60,11 @@ With a `[[code]]` entry in `depwalk.toml`, depwalk also reads source files. It w
 
 **Generated code.** A generated file names its source in a header comment, such as `// source: shop/v1/orders.proto`. With the header patterns in `[generated]`, that line becomes an edge from the generated file (for Go, from its package) to the source. A change to a proto file then reaches the code generated from it and everything that imports that code. Go is counted by package and Dart by file, so the Go side is the coarser one: a package that holds the code of several proto files depends on all of them.
 
-**Database.** With a `[sql]` section, each table is a node and each file of queries is a file that uses the tables it names. The tables are those the migrations leave: `CREATE TABLE`, `DROP TABLE` and `ALTER TABLE … RENAME TO` are applied in file-name order. A query file uses a table when the table's name follows `FROM`, `JOIN`, `INTO` or `UPDATE`; a name that is no known table, such as a subquery's, makes no edge. Code generated from a query file (by sqlc, for example) joins it through its header comment, so a change to a table reaches its queries, the generated code and everything that imports it. SQL written inside strings of other languages is not read.
+**Database.** With a `[sql]` section, each table is a node and each file of queries is a file that uses the tables it names. The tables are those the migrations leave: `CREATE TABLE`, `DROP TABLE` and `ALTER TABLE … RENAME TO` are applied in file-name order. A query file uses a table when the table's name follows `FROM`, `JOIN`, `INTO` or `UPDATE`; a name that is no known table, such as a subquery's, makes no edge. Code generated from a query file (by sqlc, for example) joins it through its header comment, so a change to a table reaches its queries, the generated code and everything that imports it. A function or procedure the migrations define is a node too, `function:<name>`: `CREATE`, `CREATE OR REPLACE`, `DROP` and `ALTER … RENAME TO` are applied in the same order, and functions that differ only in their arguments are one node. A query file uses a function when it calls it, and the dollar-quoted body of a function is read the same way, so a change to a table reaches the functions that read it and the queries that call those. Triggers are not read. SQL written inside strings of other languages is not read.
 
 **Specifications.** With a `[cite]` section, each entry a specification defines, such as a requirement or a screen, is a node named by its id, and each document is a node. A file that mentions an entry's id gets an edge to it: a document, a source file of any configured language (a Go file stands for its package), or an open task. Generated code is skipped, because its source carries the mention. `depwalk impact R-12` then lists what mentions the entry, and `impact` on a file lists the entries it mentions. A mention is a weaker edge than an import: it says the two belong together, so it is followed one step and no further. An id that is mentioned but defined nowhere is a warning; a file that writes made-up ids on purpose, such as a test of the ids, goes in `ignore`.
 
-**Lookup by name.** `depwalk impact PlaceOrder` finds the proto file that declares that call. A service name, or `Service.Call`, works too, and so does a table's name: `depwalk impact orders`.
+**Lookup by name.** `depwalk impact PlaceOrder` finds the proto file that declares that call. A service name, or `Service.Call`, works too, and so does the name of a table or a database function: `depwalk impact orders`.
 
 A task joins the code through the paths in its **May touch** line: a file, a directory (everything under it), a Go file (its package), or a file not written yet (the package it will sit in).
 
