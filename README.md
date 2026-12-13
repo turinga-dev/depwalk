@@ -6,6 +6,8 @@ Walk a project's dependency graph and ask what blocks what in one call.
 
 ## What it does
 
+For diagrams of the build, the graph and a worked query, see [How depwalk works](docs/how-it-works.md).
+
 depwalk builds a graph from sources a project already has, then answers questions from memory. Level one reads GitHub issues: each task issue is a node, each task it waits on is an edge, and each thing it waits on outside the project (an approval, an account, a device) is an external node.
 
 ```
