@@ -22,7 +22,14 @@ impl Project {
     }
 
     fn graph(&self) -> Graph {
-        graph(&self.0)
+        graph(&self.0, "[[code]]\nlanguage = \"typescript\"\n")
+    }
+
+    fn graph_with_sql(&self) -> Graph {
+        graph(
+            &self.0,
+            "[[code]]\nlanguage = \"typescript\"\n[sql]\nmigrations = [\"db\"]\n",
+        )
     }
 }
 
@@ -32,8 +39,8 @@ impl Drop for Project {
     }
 }
 
-fn graph(root: &Path) -> Graph {
-    let config = Config::parse("[[code]]\nlanguage = \"typescript\"\n").unwrap();
+fn graph(root: &Path, config: &str) -> Graph {
+    let config = Config::parse(config).unwrap();
     let tasks = TaskStage {
         built_at: 0,
         source: String::new(),
@@ -276,4 +283,101 @@ fn files_that_pass_names_round_in_a_circle_end() {
         ],
     );
     assert_eq!(imports(&project.graph(), "use.ts"), ["a.ts", "b.ts"]);
+}
+
+const DATABASE: &[(&str, &str)] = &[
+    ("db/1.sql", "create table shop.orders (id int);\ncreate table shop.lines (id int);\ncreate table shop.log (id int);\n\
+create function shop.write_log() returns trigger language plpgsql as $$ begin insert into shop.log values (1); return new; end $$;\n\
+create function shop.check_line() returns trigger language plpgsql as $$ begin return new; end $$;\n\
+create function shop.close_order(int) returns void language sql as $$ update shop.orders set id = $1 $$;\n\
+create function shop.old() returns trigger language plpgsql as $$ begin return new; end $$;\n\
+create trigger log_it after update of id or delete on shop.orders for each row execute function shop.write_log();\n\
+create trigger check_it before insert on shop.lines for each row execute procedure shop.check_line();\n\
+create trigger old_one before insert on shop.lines for each row execute function shop.old();\n"),
+    ("db/2.sql", "drop trigger old_one on shop.lines;\ncreate or replace view shop.open_orders as select o.id from shop.orders o;\n"),
+];
+
+fn with_database(name: &str, source: &str) -> Vec<String> {
+    let mut files = DATABASE.to_vec();
+    files.push(("src/a.ts", source));
+    imports(&Project::new(name, &files).graph_with_sql(), "src/a.ts")
+}
+
+#[test]
+fn sql_in_a_string_leads_to_tables_views_and_functions() {
+    let source = r#"
+import { query } from "somewhere";
+await query("select shop.close_order($1)", [id]);
+await query(`select l.id from shop.lines l join shop.open_orders o on o.id = ${id}`);
+const sample = "Choose from orders"; // select * from shop.log
+"#;
+    assert_eq!(
+        with_database("sql", source),
+        ["function:close_order", "table:lines", "table:open_orders"]
+    );
+}
+
+#[test]
+fn a_write_leads_to_the_function_its_trigger_runs() {
+    let writes = |name, sql: &str| with_database(name, &format!("run(\"{sql}\");\n"));
+    assert_eq!(
+        writes("insert", "insert into shop.lines\\nvalues (1)"),
+        ["function:check_line", "table:lines"],
+        "a dropped trigger runs nothing"
+    );
+    assert_eq!(
+        writes("update", "update shop.orders set id = 2"),
+        ["function:write_log", "table:orders"]
+    );
+    assert_eq!(
+        writes("read", "select id from shop.orders"),
+        ["table:orders"]
+    );
+    assert_eq!(
+        writes("other", "insert into shop.orders values (1)"),
+        ["table:orders"]
+    );
+    assert_eq!(
+        writes(
+            "upsert",
+            "insert into shop.orders values (1) on conflict (id) do update set id = 2"
+        ),
+        ["function:write_log", "table:orders"]
+    );
+}
+
+#[test]
+fn functions_and_views_lead_on_to_what_they_use() {
+    let g = Project::new("chain", DATABASE).graph_with_sql();
+    assert_eq!(
+        imports(&g, "function:close_order"),
+        ["function:write_log", "table:orders"]
+    );
+    assert_eq!(imports(&g, "function:write_log"), ["table:log"]);
+    assert_eq!(imports(&g, "table:open_orders"), ["table:orders"]);
+}
+
+#[test]
+fn names_given_to_a_query_builder_are_read() {
+    let source = r#"
+await db.from("open_orders").select();
+await db.rpc("close_order", { id });
+await db.insertInto("lines").values(line).execute();
+const list = Array.from("abc");
+"#;
+    assert_eq!(
+        with_database("builder", source),
+        [
+            "function:check_line",
+            "function:close_order",
+            "table:lines",
+            "table:open_orders"
+        ]
+    );
+}
+
+#[test]
+fn a_name_put_together_as_the_code_runs_is_no_edge() {
+    let source = "query(`select * from shop.${name}`); query(`select * from orders_${year}`);\n";
+    assert_eq!(with_database("built", source), [""; 0]);
 }

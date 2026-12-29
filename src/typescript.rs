@@ -47,6 +47,10 @@ pub struct Outline {
     pub stars: Vec<String>,
     /// The names the file gives out that it holds itself.
     pub declared: BTreeSet<String>,
+    /// The texts of strings and templates, any of which may be SQL. What a template works
+    /// out as the code runs stands as `_`. A name given to a query builder, as in
+    /// `.from("orders")`, stands as the SQL it makes.
+    pub texts: Vec<String>,
 }
 
 struct Scanner<'a> {
@@ -172,7 +176,9 @@ impl Scanner<'_> {
             let Some(byte) = self.peek() else { return };
             match byte {
                 b'"' | b'\'' => {
-                    self.string();
+                    if let Some(text) = self.string() {
+                        out.texts.push(unescape(&text));
+                    }
                 }
                 b'`' => self.template(out),
                 b'/' if b"(,=:[!&|?{;+>".contains(&self.before) || self.before == 0 => {
@@ -196,7 +202,7 @@ impl Scanner<'_> {
                     let member = self.before == b'.';
                     let word = self.word();
                     match word.as_str() {
-                        _ if member => {}
+                        _ if member => self.builder(&word, out),
                         "import" => self.import(top && depth == 0, out),
                         "require" => self.call(out),
                         "export" if top && depth == 0 => self.export(out),
@@ -214,20 +220,52 @@ impl Scanner<'_> {
 
     fn template(&mut self, out: &mut Outline) {
         self.at += 1;
+        let mut text = Vec::new();
         while let Some(byte) = self.peek() {
             self.at += 1;
             match byte {
                 b'`' => break,
-                b'\\' => self.at += 1,
+                b'\\' => {
+                    text.push(byte);
+                    text.extend(self.peek());
+                    self.at += 1;
+                }
                 b'$' if self.peek() == Some(b'{') => {
                     self.at += 1;
                     self.before = b'{';
                     self.code(false, out);
+                    text.push(b'_');
                 }
-                _ => {}
+                _ => text.push(byte),
             }
         }
+        out.texts.push(unescape(&String::from_utf8_lossy(&text)));
         self.before = b'`';
+    }
+
+    /// A call such as `.from("orders")` or `.rpc("close_order")`. The scanner stays where it
+    /// is, so what is between the brackets is read as any other code.
+    fn builder(&mut self, method: &str, out: &mut Outline) {
+        // What follows `.from("orders")` may read or write, so it stands for both.
+        let (before, after) = match method {
+            "rpc" => ("select ", "()"),
+            "from" => ("merge into ", ""),
+            "selectFrom" | "innerJoin" | "leftJoin" | "rightJoin" | "fullJoin" => {
+                ("select from ", "")
+            }
+            "insertInto" => ("insert into ", ""),
+            "updateTable" => ("update ", " set"),
+            "deleteFrom" => ("delete from ", ""),
+            _ => return,
+        };
+        let (at, last) = (self.at, self.before);
+        if self.mark(b'(') {
+            self.blank();
+            if let Some(name) = self.string() {
+                out.texts.push(format!("{before}{name}{after}"));
+            }
+        }
+        (self.at, self.before) = (at, last);
     }
 
     /// `import("x")` or `require("x")`. A path that is worked out as the code runs is not
@@ -407,6 +445,23 @@ impl Scanner<'_> {
             }
         }
     }
+}
+
+/// A string as the code sees it, near enough to read SQL in it.
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('n' | 'r' | 't' | '\n') => out.push(' '),
+                Some(other) => out.push(other),
+                None => {}
+            },
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Reads a whole file, since an export may stand anywhere at its top level.

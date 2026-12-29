@@ -294,7 +294,7 @@ impl Default for Generated {
 pub struct Sql {
     /// Directories of migration files, read in name order. `CREATE TABLE`, `DROP TABLE` and
     /// `ALTER TABLE … RENAME TO` leave the tables that exist now; each is a node. So is each
-    /// function or procedure that `CREATE`, `DROP` and `ALTER … RENAME TO` leave.
+    /// view, function and procedure that `CREATE`, `DROP` and `ALTER … RENAME TO` leave.
     #[serde(default)]
     pub migrations: Vec<String>,
     /// Directories whose other `.sql` files, at any depth, are files of queries. A query
