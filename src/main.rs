@@ -149,6 +149,13 @@ fn load_graph(args: &Args, config: &Config, dir: &Path, force: bool) -> Result<G
                 eprintln!("depwalk: tasks were not refreshed ({reason}); using the last build");
                 old
             }
+            // What uses some code does not depend on the tasks. Nothing is saved, so the next
+            // question tries to read them again.
+            (Err(reason), None) if args.command == "impact" && !config.code.is_empty() => {
+                eprintln!("depwalk: tasks could not be read ({reason}); answering from code only");
+                let code = code::scan(config, dir)?;
+                return Ok(Graph::new(Snapshot::new(TaskStage::not_read(now()), code)));
+            }
             (Err(reason), _) => return Err(reason),
         },
     };

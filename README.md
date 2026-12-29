@@ -80,7 +80,7 @@ SQL inside strings of Go and Dart is not read.
 
 A task joins the code through the paths in its **May touch** line: a file, a directory (everything under it), a Go file (its package), or a file not written yet (the package it will sit in).
 
-The code part of the snapshot is rebuilt whenever a source file is added, removed or changed, so an `impact` answer always matches the checkout. This needs no network.
+The code part of the snapshot is rebuilt whenever a source file is added, removed or changed, so an `impact` answer always matches the checkout. This needs no network. Where the tasks have never been read and cannot be, such as on a machine without the sign-in, `impact` answers from the code alone and says that open tasks are not listed.
 
 | Option | Effect |
 |---|---|

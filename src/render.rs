@@ -1,6 +1,6 @@
 //! Answers as short text for people and agents, or as JSON for programs.
 
-use crate::graph::{Graph, Kind};
+use crate::graph::{Graph, Kind, NOT_READ};
 use crate::query::{self, Blocked, Blockers, Impact, TreeLine};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -312,7 +312,9 @@ pub fn impact_text(g: &Graph, path: &str, impact: &Impact, all: bool) -> String 
     let no_task = impact.tasks_on_targets.is_empty()
         && impact.tasks_on_users.is_empty()
         && impact.tasks_citing.is_empty();
-    if no_task {
+    if g.source == NOT_READ {
+        out.push_str("open tasks are not listed, because the tasks could not be read\n");
+    } else if no_task {
         out.push_str("no open task names it or the code using it\n");
     }
     out
@@ -322,6 +324,7 @@ pub fn impact_json(g: &Graph, path: &str, impact: &Impact) -> Value {
     let tasks = |nodes: &[usize]| nodes.iter().map(|&n| node_json(g, n)).collect::<Vec<_>>();
     json!({
         "path": path,
+        "tasks_read": g.source != NOT_READ,
         "targets": ids(g, &impact.targets),
         "direct": ids(g, &impact.direct),
         "indirect": ids(g, &impact.indirect),
