@@ -49,7 +49,7 @@ pub struct Outline {
     pub declared: BTreeSet<String>,
     /// The texts of strings and templates, any of which may be SQL. What a template works
     /// out as the code runs stands as `_`. A name given to a query builder, as in
-    /// `.from("orders")`, stands as the SQL it makes.
+    /// `.from("orders")`, stands as SQL that does not say which columns it uses.
     pub texts: Vec<String>,
 }
 
@@ -58,6 +58,8 @@ struct Scanner<'a> {
     at: usize,
     /// The last byte that is no space or comment. It tells a pattern from a division.
     before: u8,
+    /// Where the last string ended, to join the parts of `"a" + b + "c"`.
+    string_end: usize,
 }
 
 fn in_word(byte: u8) -> bool {
@@ -176,8 +178,9 @@ impl Scanner<'_> {
             let Some(byte) = self.peek() else { return };
             match byte {
                 b'"' | b'\'' => {
+                    let start = self.at;
                     if let Some(text) = self.string() {
-                        out.texts.push(unescape(&text));
+                        self.text(start, unescape(&text), out);
                     }
                 }
                 b'`' => self.template(out),
@@ -219,6 +222,7 @@ impl Scanner<'_> {
     }
 
     fn template(&mut self, out: &mut Outline) {
+        let start = self.at;
         self.at += 1;
         let mut text = Vec::new();
         while let Some(byte) = self.peek() {
@@ -239,8 +243,30 @@ impl Scanner<'_> {
                 _ => text.push(byte),
             }
         }
-        out.texts.push(unescape(&String::from_utf8_lossy(&text)));
+        self.text(start, unescape(&String::from_utf8_lossy(&text)), out);
         self.before = b'`';
+    }
+
+    /// Keeps a string that began at `start`. One added to the string before it goes on from
+    /// there, with `_` for what the code puts between them.
+    fn text(&mut self, start: usize, text: String, out: &mut Outline) {
+        let between = &self.text[self.string_end.min(start)..start];
+        let between = String::from_utf8_lossy(between);
+        let between = between.trim();
+        let added = self.string_end > 0
+            && between.starts_with('+')
+            && between.ends_with('+')
+            && !between.contains([';', '{', '}']);
+        self.string_end = self.at;
+        match out.texts.last_mut().filter(|_| added) {
+            Some(last) => {
+                if between.len() > 1 {
+                    last.push('_');
+                }
+                last.push_str(&text);
+            }
+            None => out.texts.push(text),
+        }
     }
 
     /// A call such as `.from("orders")` or `.rpc("close_order")`. The scanner stays where it
@@ -249,13 +275,13 @@ impl Scanner<'_> {
         // What follows `.from("orders")` may read or write, so it stands for both.
         let (before, after) = match method {
             "rpc" => ("select ", "()"),
-            "from" => ("merge into ", ""),
+            "from" => ("merge into ", " where"),
             "selectFrom" | "innerJoin" | "leftJoin" | "rightJoin" | "fullJoin" => {
-                ("select from ", "")
+                ("select * from ", "")
             }
             "insertInto" => ("insert into ", ""),
             "updateTable" => ("update ", " set"),
-            "deleteFrom" => ("delete from ", ""),
+            "deleteFrom" => ("delete from ", " where"),
             _ => return,
         };
         let (at, last) = (self.at, self.before);
@@ -471,6 +497,7 @@ pub fn outline(source: &str) -> Outline {
         text: source.as_bytes(),
         at: 0,
         before: 0,
+        string_end: 0,
     };
     scan.code(true, &mut out);
     out
@@ -485,6 +512,7 @@ fn loose_json(text: &str) -> Option<Value> {
         text: text.as_bytes(),
         at: 0,
         before: 0,
+        string_end: 0,
     };
     let mut out: Vec<u8> = Vec::new();
     loop {

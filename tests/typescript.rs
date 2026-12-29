@@ -3,6 +3,7 @@
 use depwalk::code;
 use depwalk::config::Config;
 use depwalk::graph::{Graph, Snapshot, TaskStage};
+use depwalk::query;
 use depwalk::typescript::{outline, Names};
 use std::path::{Path, PathBuf};
 
@@ -300,7 +301,13 @@ create trigger old_one before insert on shop.lines for each row execute function
 fn with_database(name: &str, source: &str) -> Vec<String> {
     let mut files = DATABASE.to_vec();
     files.push(("src/a.ts", source));
-    imports(&Project::new(name, &files).graph_with_sql(), "src/a.ts")
+    let graph = Project::new(name, &files).graph_with_sql();
+    without_columns(imports(&graph, "src/a.ts"))
+}
+
+fn without_columns(mut ids: Vec<String>) -> Vec<String> {
+    ids.retain(|id| !id.starts_with("column:"));
+    ids
 }
 
 #[test]
@@ -310,11 +317,18 @@ import { query } from "somewhere";
 await query("select shop.close_order($1)", [id]);
 await query(`select l.id from shop.lines l join shop.open_orders o on o.id = ${id}`);
 const sample = "Choose from orders"; // select * from shop.log
+const title = "write_log (see the notes)";
 "#;
     assert_eq!(
         with_database("sql", source),
         ["function:close_order", "table:lines", "table:open_orders"]
     );
+}
+
+#[test]
+fn a_call_alone_in_a_string_is_read() {
+    let source = "query('shop.close_order(' + id + ')');\n";
+    assert_eq!(with_database("call", source), ["function:close_order"]);
 }
 
 #[test]
@@ -350,11 +364,18 @@ fn a_write_leads_to_the_function_its_trigger_runs() {
 fn functions_and_views_lead_on_to_what_they_use() {
     let g = Project::new("chain", DATABASE).graph_with_sql();
     assert_eq!(
-        imports(&g, "function:close_order"),
+        without_columns(imports(&g, "function:close_order")),
         ["function:write_log", "table:orders"]
     );
-    assert_eq!(imports(&g, "function:write_log"), ["table:log"]);
-    assert_eq!(imports(&g, "table:open_orders"), ["table:orders"]);
+    assert_eq!(
+        imports(&g, "function:write_log"),
+        ["column:orders.id", "table:log", "table:orders"],
+        "a trigger's function reads the rows of its table"
+    );
+    assert_eq!(
+        without_columns(imports(&g, "table:open_orders")),
+        ["table:orders"]
+    );
 }
 
 #[test]
@@ -380,4 +401,172 @@ const list = Array.from("abc");
 fn a_name_put_together_as_the_code_runs_is_no_edge() {
     let source = "query(`select * from shop.${name}`); query(`select * from orders_${year}`);\n";
     assert_eq!(with_database("built", source), [""; 0]);
+}
+
+#[test]
+fn a_string_put_together_is_one_text() {
+    let found =
+        outline("run('select a ' + 'from b where c = ' + value + \" and d\"); f('x'); g('y');\n");
+    assert_eq!(found.texts, ["select a from b where c = _ and d", "x", "y"]);
+}
+
+const COLUMNS: &str = "\
+create table shop.people (id int primary key, name text not null, mail text default lower('A,b'), constraint named check (name <> ''), unique (mail, name));\n\
+create table shop.orders (id int, person_id int references shop.people (id), total numeric(10, 2), old_note text);\n\
+alter table shop.orders add column state text not null default 'new', add if not exists paid boolean, drop column old_note;\n\
+alter table shop.orders rename column total to amount;\n\
+alter table shop.orders add constraint positive check (amount > 0), alter column state set default 'x';\n\
+create function shop.stamp() returns trigger language plpgsql as $$ begin if new.state = 'paid' then new.paid := true; end if; return new; end $$;\n\
+create trigger stamp before update of amount on shop.orders for each row execute function shop.stamp();\n\
+create function shop.one(int) returns shop.people language sql as $$ select p.* from shop.people p where p.id = $1 $$;\n";
+
+/// `(uses it, may use it)`, one step from the column.
+fn users(source: &str, column: &str, name: &str) -> (Vec<String>, Vec<String>) {
+    let files = [("db/1.sql", COLUMNS), ("src/a.ts", source)];
+    let g = Project::new(name, &files).graph_with_sql();
+    let targets = g.code_at(&format!("column:{column}"));
+    assert_eq!(targets.len(), 1, "{column} is no column");
+    let impact = query::impact(&g, &targets);
+    let ids = |nodes: &[usize]| nodes.iter().map(|&n| g.nodes[n].id.clone()).collect();
+    (ids(&impact.direct), ids(&impact.maybe))
+}
+
+#[test]
+fn migrations_leave_the_columns_that_exist_now() {
+    let g = Project::new("migrated", &[("db/1.sql", COLUMNS)]).graph_with_sql();
+    let ids = g.nodes.iter().map(|n| n.id.as_str());
+    let columns: Vec<&str> = ids.filter_map(|id| id.strip_prefix("column:")).collect();
+    assert_eq!(
+        columns,
+        [
+            "orders.amount",
+            "orders.id",
+            "orders.paid",
+            "orders.person_id",
+            "orders.state",
+            "people.id",
+            "people.mail",
+            "people.name"
+        ]
+    );
+}
+
+/// Whether the file uses the column, may use it, or neither.
+fn use_of(sql: &str, column: &str, name: &str) -> &'static str {
+    let (direct, maybe) = users(&format!("run(`{sql}`);\n"), column, name);
+    let file = "src/a.ts".to_string();
+    match (direct.contains(&file), maybe.contains(&file)) {
+        (true, false) => "uses",
+        (false, true) => "may use",
+        (false, false) => "no",
+        _ => panic!("both"),
+    }
+}
+
+#[test]
+fn a_query_uses_the_columns_it_writes_out() {
+    let join = "select o.id, p.name from shop.orders o join shop.people as p on p.id = o.person_id";
+    let cases = [
+        (join, "people.name", "uses"),
+        (join, "people.mail", "no"),
+        (join, "orders.person_id", "uses"),
+        (join, "orders.state", "no"),
+        (
+            "select count(*) from shop.orders where id = 1",
+            "orders.state",
+            "no",
+        ),
+        (
+            "select id from shop.orders where id = ${id} limit ${n}",
+            "orders.state",
+            "no",
+        ),
+        (
+            "insert into shop.people (id, name) values (${a}, ${b})",
+            "people.mail",
+            "no",
+        ),
+        (
+            "update shop.people set name = 'mail' where id = $1",
+            "people.mail",
+            "no",
+        ),
+        (
+            "delete from shop.people where mail = $1",
+            "people.mail",
+            "uses",
+        ),
+        (
+            "insert into shop.people (id) values (1) on conflict (mail) do nothing",
+            "people.mail",
+            "uses",
+        ),
+    ];
+    for (at, (sql, column, want)) in cases.into_iter().enumerate() {
+        assert_eq!(
+            use_of(sql, column, &format!("written{at}")),
+            want,
+            "{sql}: {column}"
+        );
+    }
+}
+
+#[test]
+fn a_query_that_does_not_write_columns_out_may_use_any() {
+    let cases = [
+        "select * from shop.people",
+        "select id, p.* from shop.people p",
+        "select to_jsonb(p) from shop.people p",
+        "select p from shop.people p",
+        "select ${columns} from shop.people",
+        "select id, ${more} from shop.people",
+        "update shop.people set ${changes} where id = $1",
+        "insert into shop.people values (1, 'a', 'b')",
+        "insert into shop.people (${columns}) values (1)",
+        "select id from shop.people where ${filter}",
+        "select id from shop.people order by ${by}",
+        "delete from shop.people where id = 1 returning *",
+    ];
+    for (at, sql) in cases.into_iter().enumerate() {
+        assert_eq!(
+            use_of(sql, "people.mail", &format!("whole{at}")),
+            "may use",
+            "{sql}"
+        );
+    }
+    let other = "select p.*, o.id from shop.people p, shop.orders o";
+    assert_eq!(use_of(other, "people.mail", "whole-one"), "may use");
+    assert_eq!(use_of(other, "orders.state", "whole-other"), "no");
+}
+
+#[test]
+fn a_query_builder_may_use_any_column() {
+    let source = "await db.from('people').select('id');\n";
+    let (direct, maybe) = users(source, "people.mail", "builder-columns");
+    assert!(direct.is_empty());
+    assert_eq!(maybe, ["function:one", "src/a.ts"]);
+}
+
+#[test]
+fn functions_and_triggers_use_columns_too() {
+    let (direct, _) = users("", "orders.state", "new-row");
+    assert_eq!(direct, ["function:stamp"]);
+    let (direct, _) = users("", "orders.amount", "update-of");
+    assert_eq!(direct, ["function:stamp"]);
+    let (direct, maybe) = users("", "people.mail", "row-type");
+    assert!(direct.is_empty());
+    assert_eq!(maybe, ["function:one"]);
+}
+
+#[test]
+fn a_table_named_as_the_code_runs_is_a_warning() {
+    let files = [
+        ("db/1.sql", COLUMNS),
+        ("src/a.ts", "run(`select id from shop.${table}`);\n"),
+    ];
+    let g = Project::new("unknown-table", &files).graph_with_sql();
+    assert_eq!(
+        g.warnings,
+        ["1 files query a table whose name is put together as the code runs, first src/a.ts"]
+    );
 }
