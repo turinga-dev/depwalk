@@ -17,3 +17,4 @@ pub mod graph;
 pub mod query;
 pub mod reader;
 pub mod render;
+pub mod typescript;

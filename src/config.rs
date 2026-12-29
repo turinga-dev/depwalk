@@ -35,6 +35,8 @@ pub struct Config {
 pub enum Language {
     Go,
     Dart,
+    /// TypeScript and JavaScript: each file is a node and an import is an edge.
+    Typescript,
     /// Protocol Buffers files: each file is a node and an import is an edge.
     Proto,
     /// Set by depwalk for the `[sql]` directories; not a value for `[[code]]`.
@@ -51,7 +53,8 @@ pub enum Language {
 pub struct Code {
     pub language: Language,
     /// Relative to `depwalk.toml`. For Go, the directory that holds `go.mod`. For Dart, a
-    /// directory above every `pubspec.yaml` to read.
+    /// directory above every `pubspec.yaml` to read, and for TypeScript one above every
+    /// `package.json`.
     #[serde(default = "default_code_path")]
     pub path: String,
     /// Directory names that are not read, at any depth. Names starting with a dot never are.
