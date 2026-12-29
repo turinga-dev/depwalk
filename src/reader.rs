@@ -1,7 +1,10 @@
-//! Turns GitHub issues into a snapshot. Every node and edge comes from text in an issue;
-//! nothing is guessed, so the same issues always give the same graph.
+//! Turns tasks into a snapshot. Every node and edge comes from what a task says; nothing is
+//! guessed, so the same tasks always give the same graph.
+//!
+//! A task source is anything that gives a list of [`Task`]. GitHub issues are read here and
+//! Jira tickets in [`crate::jira`]; [`build_tasks`] does not know which it was.
 
-use crate::config::Config;
+use crate::config::{Config, SourceKind};
 use crate::graph::{clean_path, Kind, Node, TaskStage};
 use regex::Regex;
 use serde::Deserialize;
@@ -18,6 +21,29 @@ pub struct Issue {
     pub body: Option<String>,
     #[serde(default)]
     pub state: String,
+}
+
+/// A task as every source hands it over.
+#[derive(Clone, Debug)]
+pub struct Task {
+    /// The node id: `#12` for a GitHub issue, `SHOP-12` for a Jira ticket.
+    pub id: String,
+    pub title: String,
+    /// Markdown text, which holds the fields that `[task]` describes.
+    pub body: String,
+    pub open: bool,
+    /// Who the source says does the task. An owner field in the body goes before it.
+    pub owner: Option<String>,
+    /// The tasks the source itself links as holding this one back, beside those the body
+    /// names.
+    pub waits_on: Vec<Wait>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Wait {
+    pub id: String,
+    /// Whether it still holds the task back, for a task the source did not hand over.
+    pub open: bool,
 }
 
 const ISSUE_LIMIT: &str = "10000";
@@ -145,31 +171,62 @@ fn hold_id(text: &str, keys: &[Regex]) -> String {
     format!("hold:{}", short_hash(words.join(" ").trim_end_matches('.')))
 }
 
-/// Builds the task stage. `now` is passed in so a build is repeatable in tests.
-pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<TaskStage, String> {
-    let patterns = Patterns::new(config)?;
-    issues.sort_by_key(|issue| issue.number);
-    issues.dedup_by_key(|issue| issue.number);
+/// Builds the task stage from GitHub issues.
+pub fn build(config: &Config, issues: Vec<Issue>, now: u64) -> Result<TaskStage, String> {
+    let tasks = issues
+        .into_iter()
+        .map(|issue| Task {
+            id: task_id(issue.number),
+            title: issue.title,
+            body: issue.body.unwrap_or_default(),
+            open: !issue.state.eq_ignore_ascii_case("closed"),
+            owner: None,
+            waits_on: Vec::new(),
+        })
+        .collect();
+    build_tasks(config, tasks, now)
+}
 
-    let mut nodes = Vec::with_capacity(issues.len());
+/// `SHOP-12` as `("SHOP-", 12)`, so that tasks are listed in the order they were made.
+fn order(id: &str) -> (&str, u64) {
+    let digits = id.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    (&id[..digits], id[digits..].parse().unwrap_or(0))
+}
+
+/// Builds the task stage. `now` is passed in so a build is repeatable in tests.
+pub fn build_tasks(config: &Config, mut tasks: Vec<Task>, now: u64) -> Result<TaskStage, String> {
+    let patterns = Patterns::new(config)?;
+    tasks.sort_by(|a, b| order(&a.id).cmp(&order(&b.id)));
+    tasks.dedup_by(|a, b| a.id == b.id);
+    let (source, listed) = match config.source.kind {
+        SourceKind::Github => (
+            match &config.source.repo {
+                Some(repo) => format!("github issues: {repo}, label {}", config.source.label),
+                None => format!("github issues: label {}", config.source.label),
+            },
+            format!("an issue labelled {}", config.source.label),
+        ),
+        SourceKind::Jira => (
+            format!("jira: {}", config.source.jql.as_deref().unwrap_or("")),
+            "a ticket that source.jql finds".to_string(),
+        ),
+    };
+
+    let mut nodes = Vec::with_capacity(tasks.len());
     let mut index: HashMap<String, u32> = HashMap::new();
     let mut aliases = BTreeMap::new();
     let mut warnings = Vec::new();
-    let bodies: Vec<String> = issues
-        .iter()
-        .map(|i| i.body.as_deref().unwrap_or("").replace("\r\n", "\n"))
-        .collect();
+    let bodies: Vec<String> = tasks.iter().map(|t| t.body.replace("\r\n", "\n")).collect();
 
-    for (issue, body) in issues.iter().zip(&bodies) {
-        let id = task_id(issue.number);
-        let owner = field(&patterns.owner, body)
-            .split_whitespace()
-            .next()
-            .map(str::to_lowercase);
+    for (task, body) in tasks.iter().zip(&bodies) {
+        let id = task.id.clone();
+        let first_word = |text: &str| text.split_whitespace().next().map(str::to_lowercase);
+        let owner =
+            first_word(field(&patterns.owner, body)).or_else(|| first_word(task.owner.as_deref()?));
         if let Some(alias) = patterns
             .alias
             .as_ref()
-            .and_then(|a| a.captures(&issue.title))
+            .and_then(|a| a.captures(&task.title))
         {
             if let Some(name) = alias.get(1) {
                 aliases.insert(name.as_str().to_string(), id.clone());
@@ -179,8 +236,8 @@ pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<TaskSt
         nodes.push(Node {
             id,
             kind: Kind::Task,
-            title: issue.title.trim().to_string(),
-            open: !issue.state.eq_ignore_ascii_case("closed"),
+            title: task.title.trim().to_string(),
+            open: task.open,
             owner,
             labels: Vec::new(),
         });
@@ -189,10 +246,10 @@ pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<TaskSt
     let mut edges: BTreeSet<(u32, u32)> = BTreeSet::new();
     let mut touches: BTreeSet<(u32, String)> = BTreeSet::new();
     let mut cites: BTreeSet<(u32, String)> = BTreeSet::new();
-    for (position, (issue, body)) in issues.iter().zip(&bodies).enumerate() {
+    for (position, (task, body)) in tasks.iter().zip(&bodies).enumerate() {
         let from = position as u32;
         let open = nodes[position].open;
-        let id = task_id(issue.number);
+        let id = &task.id;
 
         // A field written in the middle of a line is not read, and the task would silently
         // lose its edges. Only open tasks are reported: nobody will fix a closed one.
@@ -219,7 +276,7 @@ pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<TaskSt
             .collect();
         names.dedup();
         for name in names {
-            let target = if name.starts_with('#') {
+            let target = if name.starts_with('#') || index.contains_key(name) {
                 Some(name)
             } else {
                 aliases.get(name).map(String::as_str)
@@ -230,9 +287,22 @@ pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<TaskSt
                 }
                 Some(_) => {}
                 None if open => warnings.push(format!(
-                    "{id}: {} names {name}, which is not an issue labelled {}",
-                    config.task.depends_field, config.source.label
+                    "{id}: {} names {name}, which is not {listed}",
+                    config.task.depends_field
                 )),
+                None => {}
+            }
+        }
+
+        for wait in &task.waits_on {
+            match index.get(&wait.id) {
+                Some(&to) if to != from => {
+                    edges.insert((from, to));
+                }
+                Some(_) => {}
+                None if open && wait.open => {
+                    warnings.push(format!("{id}: waits on {}, which is not {listed}", wait.id))
+                }
                 None => {}
             }
         }
@@ -246,7 +316,7 @@ pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<TaskSt
                 touches.insert((from, clean_path(path.as_str())));
             }
             for mention in &patterns.mentions {
-                for text in [issue.title.as_str(), body.as_str()] {
+                for text in [task.title.as_str(), body.as_str()] {
                     for found in mention.captures_iter(text) {
                         if let Some(id) = found.get(1).or(found.get(0)) {
                             cites.insert((from, id.as_str().to_string()));
@@ -275,10 +345,6 @@ pub fn build(config: &Config, mut issues: Vec<Issue>, now: u64) -> Result<TaskSt
         }
     }
 
-    let source = match &config.source.repo {
-        Some(repo) => format!("github issues: {repo}, label {}", config.source.label),
-        None => format!("github issues: label {}", config.source.label),
-    };
     Ok(TaskStage {
         built_at: now,
         source,
