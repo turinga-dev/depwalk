@@ -21,6 +21,7 @@ pub const TS_FILE: &str = "typescript file";
 pub const PROTO_FILE: &str = "proto file";
 pub const SQL_QUERY_FILE: &str = "sql query file";
 pub const TABLE: &str = "table";
+pub const VIEW: &str = "view";
 pub const FUNCTION: &str = "function";
 pub const DOCUMENT: &str = "document";
 

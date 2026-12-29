@@ -15,7 +15,7 @@
 use crate::config::{Cite, Code, Config, Language, Sql};
 use crate::graph::{
     clean_path, CodeStage, Kind, Node, DART_FILE, DART_PACKAGE, DOCUMENT, FUNCTION, GO_PACKAGE,
-    PROTO_FILE, SQL_QUERY_FILE, TABLE, TS_FILE, TS_PACKAGE,
+    PROTO_FILE, SQL_QUERY_FILE, TABLE, TS_FILE, TS_PACKAGE, VIEW,
 };
 use crate::typescript::{self, Files, Modules, Outline, Target};
 use regex::Regex;
@@ -184,6 +184,8 @@ struct Found {
     missing: Vec<String>,
     /// Mentions of entries that no document defines, one line per id.
     undefined: Vec<String>,
+    /// `(node, text)`: strings of code that may be SQL.
+    texts: Vec<(String, String)>,
     /// `(node, directory of the file, path its header names)`, joined to a node once every
     /// entry is read, since the source may be read after the file generated from it.
     made_from: Vec<(String, String, String)>,
@@ -495,6 +497,10 @@ fn scan_typescript(sources: &[Source], headers: &Headers, found: &mut Found) -> 
         modules: &modules,
     };
     for (path, outline) in &outlines {
+        let texts = outline.texts.iter();
+        found
+            .texts
+            .extend(texts.map(|text| (path.clone(), text.clone())));
         if let Some(package) = modules.package_of(path) {
             found.node(&package, Kind::Package, TS_PACKAGE);
         }
@@ -938,6 +944,23 @@ pub struct Routine {
     pub body: String,
 }
 
+/// A view, as its last definition left it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct View {
+    /// The migration that defined it last.
+    pub defined: String,
+    /// The query it stands for.
+    pub query: String,
+}
+
+/// What runs a function when rows of a table are written.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Trigger {
+    /// `insert`, `update`, `delete` or `truncate`.
+    pub events: BTreeSet<String>,
+    pub function: String,
+}
+
 /// What the migrations read so far leave in the database. Functions are known by name
 /// alone, so two that differ only in their arguments are one.
 #[derive(Clone, Debug, Default)]
@@ -945,6 +968,37 @@ pub struct Schema {
     /// Each table with the migration that created it.
     pub tables: BTreeMap<String, String>,
     pub functions: BTreeMap<String, Routine>,
+    pub views: BTreeMap<String, View>,
+    /// By table and then by name, since two tables may each have a trigger of one name.
+    pub triggers: BTreeMap<(String, String), Trigger>,
+}
+
+/// Tokens as SQL again, for a statement kept to be read later.
+fn sql_text(tokens: &[SqlToken]) -> String {
+    let texts = tokens.iter().map(|token| match token {
+        SqlToken::Word(word) => word.clone(),
+        SqlToken::Mark(mark) => char::from(*mark).to_string(),
+        SqlToken::Body(_) => String::new(),
+    });
+    texts.collect::<Vec<_>>().join(" ")
+}
+
+/// `CREATE TRIGGER name BEFORE INSERT OR UPDATE OF a ON table … EXECUTE FUNCTION f()`, from
+/// the trigger's name on: the table, and what the trigger does.
+fn trigger(statement: &[SqlToken]) -> Option<(String, Trigger)> {
+    let find = |wanted: &str| (1..statement.len()).find(|&at| word(statement, at) == Some(wanted));
+    let on = find("on")?;
+    let execute = find("execute").filter(|&at| is_routine(word(statement, at + 1)))?;
+    let events = (1..on)
+        .filter_map(|at| word(statement, at))
+        .filter(|w| matches!(*w, "insert" | "update" | "delete" | "truncate"))
+        .map(str::to_string)
+        .collect();
+    let function = word(statement, execute + 2)?.to_string();
+    Some((
+        word(statement, on + 1)?.to_string(),
+        Trigger { events, function },
+    ))
 }
 
 /// The token after a parenthesised group that starts at `at`, or `at` when none starts there.
@@ -970,12 +1024,17 @@ fn is_routine(word: Option<&str>) -> bool {
     matches!(word, Some("function" | "procedure"))
 }
 
-/// Applies a migration's `CREATE`, `DROP` and `ALTER … RENAME TO` of tables, functions and
-/// procedures to what is known so far. `file` is recorded as where a table was created or a
+/// Applies a migration's `CREATE`, `DROP` and `ALTER … RENAME TO` of tables, views, functions
+/// and procedures, and its `CREATE` and `DROP` of triggers, to what is known so far. `file` is recorded as where a table was created or a
 /// function was last defined.
 pub fn apply_migration(source: &str, file: &str, schema: &mut Schema) {
     let tokens = sql_tokens(source);
-    let Schema { tables, functions } = schema;
+    let Schema {
+        tables,
+        functions,
+        views,
+        triggers,
+    } = schema;
     let skip = |mut at: usize, words: &[&str]| {
         while word(&tokens, at).is_some_and(|w| words.contains(&w)) {
             at += 1;
@@ -995,8 +1054,31 @@ pub fn apply_migration(source: &str, file: &str, schema: &mut Schema) {
                         "unlogged",
                         "or",
                         "replace",
+                        "constraint",
+                        "materialized",
+                        "recursive",
                     ],
                 );
+                let rest = &tokens[(table + 1).min(tokens.len())..];
+                let end = rest.iter().position(|t| *t == SqlToken::Mark(b';'));
+                let statement = &rest[..end.unwrap_or(rest.len())];
+                if word(&tokens, table) == Some("trigger") {
+                    if let (Some(name), Some((on, trigger))) =
+                        (word(statement, 0), trigger(statement))
+                    {
+                        triggers.insert((on, name.to_string()), trigger);
+                    }
+                }
+                if word(&tokens, table) == Some("view") {
+                    let name = skip(table + 1, &["if", "not", "exists"]);
+                    if let Some(name) = word(&tokens, name) {
+                        let view = View {
+                            defined: file.to_string(),
+                            query: sql_text(statement),
+                        };
+                        views.insert(name.to_string(), view);
+                    }
+                }
                 if is_routine(word(&tokens, table)) {
                     if let Some(name) = word(&tokens, table + 1) {
                         // The body is the first dollar-quoted text of the statement.
@@ -1028,6 +1110,42 @@ pub fn apply_migration(source: &str, file: &str, schema: &mut Schema) {
                 let mut name = skip(at + 2, &["if", "exists"]);
                 while let Some(table) = word(&tokens, name) {
                     tables.remove(table);
+                    triggers.retain(|(on, _), _| on != table);
+                    if tokens.get(name + 1) != Some(&SqlToken::Mark(b',')) {
+                        break;
+                    }
+                    name += 2;
+                }
+            }
+            Some("drop") if word(&tokens, at + 1) == Some("trigger") => {
+                let name = skip(at + 2, &["if", "exists"]);
+                if let (Some(name), Some("on"), Some(table)) = (
+                    word(&tokens, name),
+                    word(&tokens, name + 1),
+                    word(&tokens, name + 2),
+                ) {
+                    triggers.remove(&(table.to_string(), name.to_string()));
+                }
+            }
+            Some("drop" | "alter")
+                if word(&tokens, skip(at + 1, &["materialized"])) == Some("view") =>
+            {
+                let mut name = skip(at + 1, &["materialized", "view", "if", "exists"]);
+                if word(&tokens, at) == Some("alter") {
+                    if let (Some(old), Some("rename"), Some("to"), Some(new)) = (
+                        word(&tokens, name),
+                        word(&tokens, name + 1),
+                        word(&tokens, name + 2),
+                        word(&tokens, name + 3),
+                    ) {
+                        if let Some(view) = views.remove(old) {
+                            views.insert(new.to_string(), view);
+                        }
+                    }
+                    continue;
+                }
+                while let Some(view) = word(&tokens, name) {
+                    views.remove(view);
                     if tokens.get(name + 1) != Some(&SqlToken::Mark(b',')) {
                         break;
                     }
@@ -1055,6 +1173,9 @@ pub fn apply_migration(source: &str, file: &str, schema: &mut Schema) {
                 {
                     if let Some(routine) = functions.remove(old) {
                         functions.insert(new.to_string(), routine);
+                        for trigger in triggers.values_mut().filter(|t| t.function == old) {
+                            trigger.function = new.to_string();
+                        }
                     }
                 }
             }
@@ -1067,6 +1188,13 @@ pub fn apply_migration(source: &str, file: &str, schema: &mut Schema) {
                 {
                     if let Some(created) = tables.remove(old) {
                         tables.insert(new.to_string(), created);
+                        let moved = std::mem::take(triggers).into_iter();
+                        *triggers = moved
+                            .map(|((on, name), trigger)| {
+                                let on = if on == old { new.to_string() } else { on };
+                                ((on, name), trigger)
+                            })
+                            .collect();
                     }
                 }
             }
@@ -1075,19 +1203,22 @@ pub fn apply_migration(source: &str, file: &str, schema: &mut Schema) {
     }
 }
 
-/// The known tables a file of queries names after FROM, JOIN, INTO or UPDATE, with each
+/// The known tables a file of queries names after FROM, JOIN, INTO, UPDATE, USING or
+/// TRUNCATE, with each
 /// table of a comma list after FROM. A name that is no known table, such as the name of a
 /// subquery, is left out.
 pub fn tables_used(source: &str, known: &BTreeMap<String, String>) -> BTreeSet<String> {
     let tokens = sql_tokens(source);
     let mut used = BTreeSet::new();
     for at in 0..tokens.len() {
-        let Some(keyword @ ("from" | "join" | "into" | "update")) = word(&tokens, at) else {
+        let Some(keyword @ ("from" | "join" | "into" | "update" | "using" | "truncate")) =
+            word(&tokens, at)
+        else {
             continue;
         };
         let mut name = at + 1;
         loop {
-            if word(&tokens, name) == Some("only") {
+            if matches!(word(&tokens, name), Some("only" | "table")) {
                 name += 1;
             }
             let Some(table) = word(&tokens, name) else {
@@ -1105,7 +1236,9 @@ pub fn tables_used(source: &str, known: &BTreeMap<String, String>) -> BTreeSet<S
             {
                 next += 1;
             }
-            if keyword != "from" || tokens.get(next) != Some(&SqlToken::Mark(b',')) {
+            if !matches!(keyword, "from" | "using" | "truncate")
+                || tokens.get(next) != Some(&SqlToken::Mark(b','))
+            {
                 break;
             }
             name = next + 1;
@@ -1134,10 +1267,78 @@ pub fn functions_called(source: &str, known: &BTreeMap<String, Routine>) -> BTre
     called
 }
 
-/// Tables and functions from the migrations, then a node for each file of queries. A query
-/// file, and the body of a function, gets an edge to every table it uses and every function
-/// it calls.
+/// The functions that triggers run when this SQL writes to their tables.
+pub fn functions_triggered(source: &str, schema: &Schema) -> BTreeSet<String> {
+    let tokens = sql_tokens(source);
+    let mut run = BTreeSet::new();
+    // `INSERT … ON CONFLICT DO UPDATE` updates the table it inserts into.
+    let upsert = (0..tokens.len())
+        .any(|at| word(&tokens, at) == Some("do") && word(&tokens, at + 1) == Some("update"));
+    for at in 0..tokens.len() {
+        let next = word(&tokens, at + 1);
+        let (events, mut name): (&[&str], usize) = match word(&tokens, at) {
+            Some("insert") if next == Some("into") && upsert => (&["insert", "update"], at + 2),
+            Some("insert") if next == Some("into") => (&["insert"], at + 2),
+            Some("merge") if next == Some("into") => (&["insert", "update", "delete"], at + 2),
+            Some("update") => (&["update"], at + 1),
+            Some("delete") if next == Some("from") => (&["delete"], at + 2),
+            Some("truncate") => (&["truncate"], at + 1),
+            _ => continue,
+        };
+        while matches!(word(&tokens, name), Some("only" | "table")) {
+            name += 1;
+        }
+        let Some(table) = word(&tokens, name) else {
+            continue;
+        };
+        for ((on, _), trigger) in &schema.triggers {
+            if on == table
+                && events.iter().any(|e| trigger.events.contains(*e))
+                && schema.functions.contains_key(&trigger.function)
+            {
+                run.insert(trigger.function.clone());
+            }
+        }
+    }
+    run
+}
+
+/// The dollar-quoted parts of a query, such as the code of a `DO` block.
+fn blocks(source: &str) -> Vec<String> {
+    let bodies = sql_tokens(source).into_iter().filter_map(|t| match t {
+        SqlToken::Body(body) => Some(body),
+        _ => None,
+    });
+    bodies.collect()
+}
+
+/// Whether a string of code reads as SQL and not as a sentence: "Choose from orders" names a
+/// table after FROM too.
+fn reads_as_sql(text: &str) -> bool {
+    const SIGNS: [&str; 13] = [
+        "select",
+        "insert",
+        "update",
+        "delete",
+        "merge",
+        "truncate",
+        "join",
+        "where",
+        "values",
+        "returning",
+        "with",
+        "call",
+        "perform",
+    ];
+    let tokens = sql_tokens(text);
+    (0..tokens.len()).any(|at| word(&tokens, at).is_some_and(|w| SIGNS.contains(&w)))
+}
+
+/// Tables, views and functions from the migrations, then a node for each file of queries. A
+/// query file, a string of code, a view and the body of a function get an edge to every table
+/// and view they use, every function they call and every function a trigger runs for them.
 fn scan_sql(config: &Sql, sources: Vec<&Source>, found: &mut Found) -> Result<(), String> {
+    let texts = std::mem::take(&mut found.texts);
     if sources.is_empty() {
         return Ok(());
     }
@@ -1161,12 +1362,27 @@ fn scan_sql(config: &Sql, sources: Vec<&Source>, found: &mut Found) -> Result<()
             .map_or(text.as_str(), |m| &text[..m.start()]);
         apply_migration(up, &file.path, &mut schema);
     }
-    let Schema { tables, functions } = &schema;
+    let Schema {
+        tables,
+        functions,
+        views,
+        ..
+    } = &schema;
     for (table, created) in tables {
         found.node(
             &format!("table:{table}"),
             Kind::Table,
             &format!("{TABLE}, created in {created}"),
+        );
+    }
+    // A view is read like a table and shares its names, so it is `table:<name>` too.
+    let mut relations = tables.clone();
+    for (view, View { defined, .. }) in views {
+        relations.insert(view.clone(), defined.clone());
+        found.node(
+            &format!("table:{view}"),
+            Kind::Table,
+            &format!("{VIEW}, defined in {defined}"),
         );
     }
     for (function, routine) in functions {
@@ -1177,10 +1393,11 @@ fn scan_sql(config: &Sql, sources: Vec<&Source>, found: &mut Found) -> Result<()
         );
     }
     let uses = |found: &mut Found, from: &str, sql: &str| {
-        for table in tables_used(sql, tables) {
+        for table in tables_used(sql, &relations) {
             found.import(from, &format!("table:{table}"));
         }
-        for function in functions_called(sql, functions) {
+        let called = functions_called(sql, functions);
+        for function in called.iter().chain(&functions_triggered(sql, &schema)) {
             let to = format!("function:{function}");
             if to != from {
                 found.import(from, &to);
@@ -1190,9 +1407,22 @@ fn scan_sql(config: &Sql, sources: Vec<&Source>, found: &mut Found) -> Result<()
     for (function, routine) in functions {
         uses(found, &format!("function:{function}"), &routine.body);
     }
+    for (view, View { query, .. }) in views {
+        uses(found, &format!("table:{view}"), query);
+    }
     for file in sources.iter().filter(|s| !is_migration(&s.path)) {
         found.node(&file.path, Kind::File, SQL_QUERY_FILE);
-        uses(found, &file.path, &read(file)?);
+        let text = read(file)?;
+        uses(found, &file.path, &text);
+        for block in blocks(&text) {
+            uses(found, &file.path, &block);
+        }
+    }
+    for (node, text) in texts.iter().filter(|(_, text)| reads_as_sql(text)) {
+        uses(found, node, text);
+        for block in blocks(text) {
+            uses(found, node, &block);
+        }
     }
     Ok(())
 }
