@@ -11,6 +11,7 @@
 //! A long-running server can later hold a [`graph::Graph`] and call [`query`] directly.
 
 pub mod code;
+pub mod columns;
 pub mod config;
 pub mod find;
 pub mod graph;

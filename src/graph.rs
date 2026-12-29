@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::path::Path;
 
 /// Raised when the snapshot layout changes, so an old file is rebuilt instead of misread.
-pub const SNAPSHOT_VERSION: u32 = 4;
+pub const SNAPSHOT_VERSION: u32 = 5;
 
 pub const GO_PACKAGE: &str = "go package";
 pub const DART_PACKAGE: &str = "dart package";
@@ -22,6 +22,7 @@ pub const PROTO_FILE: &str = "proto file";
 pub const SQL_QUERY_FILE: &str = "sql query file";
 pub const TABLE: &str = "table";
 pub const VIEW: &str = "view";
+pub const COLUMN: &str = "column";
 pub const FUNCTION: &str = "function";
 pub const DOCUMENT: &str = "document";
 
@@ -36,6 +37,8 @@ pub enum Kind {
     Package,
     /// A database table.
     Table,
+    /// A column of a database table.
+    Column,
     /// A function or procedure stored in the database.
     Function,
     /// An entry of a specification, such as a requirement or a screen.
@@ -48,7 +51,7 @@ impl Kind {
     pub fn is_code(self) -> bool {
         matches!(
             self,
-            Kind::Package | Kind::File | Kind::Table | Kind::Function | Kind::Spec
+            Kind::Package | Kind::File | Kind::Table | Kind::Column | Kind::Function | Kind::Spec
         )
     }
 }
@@ -107,6 +110,10 @@ pub struct CodeStage {
     /// breaks when the other changes.
     #[serde(default)]
     pub cites: Vec<(u32, u32)>,
+    /// `(from, to)` as positions in `nodes`: `from` uses columns of the table `to` without
+    /// writing out which.
+    #[serde(default)]
+    pub whole: Vec<(u32, u32)>,
     pub warnings: Vec<String>,
 }
 
@@ -179,6 +186,8 @@ pub struct Graph {
     pub cites: Vec<Vec<usize>>,
     /// `cited_by[n]`: the code, documents and open tasks that mention entry `n`.
     pub cited_by: Vec<Vec<usize>>,
+    /// `whole_by[n]`: the code that may use any column of table `n`.
+    pub whole_by: Vec<Vec<usize>>,
     pub built_at: u64,
     pub source: String,
     pub warnings: Vec<String>,
@@ -195,11 +204,13 @@ impl Graph {
         let mut warnings = tasks.warnings;
         let mut import_edges = Vec::new();
         let mut cite_edges = Vec::new();
+        let mut whole_edges = Vec::new();
         if let Some(code) = code {
             nodes.extend(code.nodes);
             warnings.extend(code.warnings);
             import_edges = code.imports;
             cite_edges = code.cites;
+            whole_edges = code.whole;
         }
         let count = nodes.len();
         let link = |edges: &[(u32, u32)], offset: usize| {
@@ -217,6 +228,7 @@ impl Graph {
         let (waits_on, waited_by) = link(&tasks.edges, 0);
         let (imports, imported_by) = link(&import_edges, first_code);
         let (cites, cited_by) = link(&cite_edges, first_code);
+        let (_, whole_by) = link(&whole_edges, first_code);
         let index = nodes
             .iter()
             .enumerate()
@@ -231,6 +243,7 @@ impl Graph {
             touched_by: vec![Vec::new(); count],
             cites,
             cited_by,
+            whole_by,
             built_at: tasks.built_at,
             source: tasks.source,
             warnings,

@@ -122,6 +122,37 @@ fn task_lines(out: &mut String, g: &Graph, title: &str, tasks: &[usize], all: bo
 }
 
 /// The code and documents that mention what was asked about, counted by package.
+/// The code that may use a column, since its queries do not say.
+fn maybe_lines(out: &mut String, g: &Graph, impact: &Impact, all: bool) {
+    let (maybe, further) = (&impact.maybe, &impact.maybe_indirect);
+    if maybe.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "may be affected: {} more use its table without writing out every column, and {} use those:",
+        maybe.len(),
+        further.len()
+    );
+    let shown = if all {
+        maybe.len()
+    } else {
+        USERS_SHOWN.min(maybe.len())
+    };
+    for &node in &maybe[..shown] {
+        let _ = writeln!(out, "  {}", g.nodes[node].id);
+    }
+    if shown < maybe.len() {
+        let _ = writeln!(out, "  and {} more (--all lists them)", maybe.len() - shown);
+    }
+    if all && !further.is_empty() {
+        out.push_str("every file and package that uses those:\n");
+        for &node in further {
+            let _ = writeln!(out, "  {}", g.nodes[node].id);
+        }
+    }
+}
+
 fn cited_by_lines(out: &mut String, g: &Graph, cited_by: &[usize], all: bool) {
     if cited_by.is_empty() {
         return;
@@ -181,6 +212,13 @@ pub fn impact_text(g: &Graph, path: &str, impact: &Impact, all: bool) -> String 
         if impact.cited_by.is_empty() {
             out.push_str("no code or document mentions it\n");
         }
+    } else if users == 0
+        && impact
+            .targets
+            .iter()
+            .all(|&t| g.nodes[t].kind == Kind::Column)
+    {
+        out.push_str("no query or function names it\n");
     } else if users == 0 {
         out.push_str("no code outside it imports it\n");
     } else {
@@ -230,6 +268,7 @@ pub fn impact_text(g: &Graph, path: &str, impact: &Impact, all: bool) -> String 
             }
         }
     }
+    maybe_lines(&mut out, g, impact, all);
     cited_by_lines(&mut out, g, &impact.cited_by, all);
     if !impact.cites.is_empty() {
         let shown = if all {
@@ -286,6 +325,8 @@ pub fn impact_json(g: &Graph, path: &str, impact: &Impact) -> Value {
         "targets": ids(g, &impact.targets),
         "direct": ids(g, &impact.direct),
         "indirect": ids(g, &impact.indirect),
+        "maybe": ids(g, &impact.maybe),
+        "maybe_indirect": ids(g, &impact.maybe_indirect),
         "tasks_on_targets": tasks(&impact.tasks_on_targets),
         "tasks_on_users": tasks(&impact.tasks_on_users),
         "mentioned_by": ids(g, &impact.cited_by),

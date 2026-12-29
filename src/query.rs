@@ -204,6 +204,11 @@ pub struct Impact {
     pub direct: Vec<usize>,
     /// Code that reaches the targets only through other code.
     pub indirect: Vec<usize>,
+    /// Code whose queries use the table of a target column and do not write out which
+    /// columns, so they may use it. None of it is in `direct` or `indirect`.
+    pub maybe: Vec<usize>,
+    /// Code that reaches the targets only through `maybe`.
+    pub maybe_indirect: Vec<usize>,
     /// Open tasks that say they may change a target.
     pub tasks_on_targets: Vec<usize>,
     /// Open tasks that say they may change code that uses a target, and no target itself.
@@ -240,8 +245,32 @@ pub fn impact(g: &Graph, targets: &[usize]) -> Impact {
             }
         }
     }
-    direct.sort_unstable();
-    indirect.sort_unstable();
+    let mut maybe = Vec::new();
+    for &target in targets {
+        let id = g.nodes[target].id.strip_prefix("column:");
+        let table = id.and_then(|id| id.split_once('.')).map(|(table, _)| table);
+        let table = table.and_then(|t| g.find(&format!("table:{t}")));
+        for &user in table.map_or(&[][..], |t| &g.whole_by[t]) {
+            if !seen[user] {
+                seen[user] = true;
+                maybe.push(user);
+            }
+        }
+    }
+    let mut maybe_indirect = Vec::new();
+    let mut next = maybe.clone();
+    while let Some(node) = next.pop() {
+        for &user in &g.imported_by[node] {
+            if !seen[user] {
+                seen[user] = true;
+                maybe_indirect.push(user);
+                next.push(user);
+            }
+        }
+    }
+    for list in [&mut direct, &mut indirect, &mut maybe, &mut maybe_indirect] {
+        list.sort_unstable();
+    }
 
     let open_tasks = |nodes: &mut dyn Iterator<Item = usize>| {
         let mut tasks: Vec<usize> = nodes
@@ -253,7 +282,10 @@ pub fn impact(g: &Graph, targets: &[usize]) -> Impact {
         tasks
     };
     let tasks_on_targets = open_tasks(&mut targets.iter().copied());
-    let mut tasks_on_users = open_tasks(&mut direct.iter().chain(&indirect).copied());
+    let mut tasks_on_users = {
+        let users = direct.iter().chain(&indirect);
+        open_tasks(&mut users.chain(&maybe).chain(&maybe_indirect).copied())
+    };
     tasks_on_users.retain(|t| !tasks_on_targets.contains(t));
 
     let is_target = |n: &usize| targets.contains(n);
@@ -279,6 +311,8 @@ pub fn impact(g: &Graph, targets: &[usize]) -> Impact {
         targets: targets.to_vec(),
         direct,
         indirect,
+        maybe,
+        maybe_indirect,
         tasks_on_targets,
         tasks_on_users,
         cited_by,
