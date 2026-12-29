@@ -1,6 +1,6 @@
-use depwalk::config::{self, Config};
+use depwalk::config::{self, Config, SourceKind};
 use depwalk::graph::{Graph, Snapshot, TaskStage};
-use depwalk::{code, find, query, reader, render};
+use depwalk::{code, find, jira, query, reader, render};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,12 +21,13 @@ commands:
   find <words>     the lines of the project's documents that say the words, each with
                    its file, line and headings; quote a phrase to keep it together
 
-a node is an issue number (1021 or #1021), an alias from depwalk.toml, or a hold id
-(hold:D-32) as the other commands print it.
+a node is an issue number (1021 or #1021), a Jira key (SHOP-12), an alias from
+depwalk.toml, or a hold id (hold:D-32) as the other commands print it.
 
 options:
   --config <file>  default: depwalk.toml in this directory or one above it
-  --from <file>    build from a saved `gh issue list --json number,title,body,state` file
+  --from <file>    build from a saved `gh issue list --json number,title,body,state` file,
+                   or from a saved Jira search when the source is Jira
   --owner <name>   blockers: count only this owner's tasks
   --all            blockers, impact and find: list everything, not only the first lines
   --fresh          rebuild the snapshot before answering
@@ -100,15 +101,27 @@ fn load_config(args: &Args) -> Result<(Config, PathBuf), String> {
 }
 
 fn read_tasks(args: &Args, config: &Config, dir: &Path) -> Result<TaskStage, String> {
-    let issues = match &args.from {
-        Some(file) => {
-            let text =
-                std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-            reader::parse_issues(&text)?
+    let saved = args
+        .from
+        .as_ref()
+        .map(|file| std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display())))
+        .transpose()?;
+    match config.source.kind {
+        SourceKind::Github => {
+            let issues = match saved {
+                Some(text) => reader::parse_issues(&text)?,
+                None => reader::fetch(config, dir)?,
+            };
+            reader::build(config, issues, now())
         }
-        None => reader::fetch(config, dir)?,
-    };
-    reader::build(config, issues, now())
+        SourceKind::Jira => {
+            let tasks = match saved {
+                Some(text) => jira::parse(config, &text)?,
+                None => jira::fetch(config)?,
+            };
+            reader::build_tasks(config, tasks, now())
+        }
+    }
 }
 
 /// Loads the snapshot into memory, rebuilding only the stage that is out of date: the task
@@ -131,7 +144,7 @@ fn load_graph(args: &Args, config: &Config, dir: &Path, force: bool) -> Result<G
                 changed = true;
                 tasks
             }
-            // Offline, or GitHub is down: an older answer with its age shown beats none.
+            // Offline, or the source is down: an older answer with its age shown beats none.
             (Err(reason), Some(old)) if !fresh => {
                 eprintln!("depwalk: tasks were not refreshed ({reason}); using the last build");
                 old

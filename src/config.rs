@@ -66,16 +66,43 @@ fn default_exclude() -> Vec<String> {
     vec!["build".into(), "node_modules".into()]
 }
 
-/// Where the task issues come from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceKind {
+    /// GitHub issues, read through the GitHub CLI.
+    #[default]
+    Github,
+    /// Jira Cloud tickets, read through its REST API.
+    Jira,
+}
+
+/// Where the tasks come from.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
-    /// `owner/name`. Without it, the GitHub CLI uses the repository of the working directory.
+    #[serde(default)]
+    pub kind: SourceKind,
+    /// GitHub: `owner/name`. Without it, the GitHub CLI uses the repository of the working directory.
     #[serde(default)]
     pub repo: Option<String>,
-    /// Issues with this label are the task nodes.
+    /// GitHub: issues with this label are the task nodes.
     #[serde(default = "default_label")]
     pub label: String,
+    /// Jira: `https://<site>.atlassian.net`, or `https://api.atlassian.com/ex/jira/<cloud id>`
+    /// for a token with scopes.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Jira: the search whose tickets are the task nodes. It should find finished tickets
+    /// too, so a link to one resolves.
+    #[serde(default)]
+    pub jql: Option<String>,
+    /// Jira: the links that make an edge, as they read on the ticket that waits.
+    #[serde(default = "default_waits_on")]
+    pub waits_on: Vec<String>,
+}
+
+fn default_waits_on() -> Vec<String> {
+    vec!["is blocked by".into()]
 }
 
 /// How a task issue's body names its owner and what it waits on.
@@ -170,8 +197,12 @@ fn default_max_age() -> u64 {
 impl Default for Source {
     fn default() -> Self {
         Source {
+            kind: SourceKind::default(),
             repo: None,
             label: default_label(),
+            url: None,
+            jql: None,
+            waits_on: default_waits_on(),
         }
     }
 }

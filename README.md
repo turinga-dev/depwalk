@@ -6,7 +6,7 @@ Walk a project's dependency graph and ask what blocks what in one call.
 
 ## What it does
 
-depwalk builds a graph from sources a project already has, then answers questions from memory. Level one reads GitHub issues: each task issue is a node, each task it waits on is an edge, and each thing it waits on outside the project (an approval, an account, a device) is an external node.
+depwalk builds a graph from sources a project already has, then answers questions from memory. Level one reads GitHub issues or Jira tickets: each task is a node, each task it waits on is an edge, and each thing it waits on outside the project (an approval, an account, a device) is an external node.
 
 ```
 $ depwalk deps 214
@@ -33,7 +33,7 @@ graph: 120 tasks (64 open), 9 external, built 2 min ago
 | `depwalk find <words>` | The lines of the project's documents that say the words, each with its file, line and the headings above it. |
 | `depwalk impact <path>` | The code that imports a file, package or directory, directly and further down, and the open tasks that may change it or the code using it. Also takes a call, a table, a database function or a specification entry by name. |
 
-A node is an issue number (`214` or `#214`), an alias, or a hold id as the other commands print it (`hold:D-7`, or `D-7`). `impact` takes a path from the project root.
+A node is an issue number (`214` or `#214`), a Jira key (`SHOP-12`), an alias, or a hold id as the other commands print it (`hold:D-7`, or `D-7`). `impact` takes a path from the project root.
 
 ```
 $ depwalk impact packages/ui/lib/src/theme.dart
@@ -80,7 +80,7 @@ The code part of the snapshot is rebuilt whenever a source file is added, remove
 | `--owner <name>` | `blockers`: counts only this owner's tasks. |
 | `--all` | `blockers`, `impact` and `find`: lists everything, not only the first lines. |
 | `--config <file>` | Uses this config file. |
-| `--from <file>` | Builds from a saved `gh issue list --json number,title,body,state` file, without calling GitHub. |
+| `--from <file>` | Builds from a saved `gh issue list --json number,title,body,state` file, or a saved Jira search, without calling either. |
 
 Only open nodes hold work back: a closed task is skipped, and an external node stays open for as long as an open task names it.
 
@@ -95,7 +95,7 @@ Only open nodes hold work back: a closed task is skipped, and an external node s
 
 Download the binary for your platform from the [releases](https://github.com/turinga-dev/depwalk/releases) and put it on your `PATH`, or build it with `cargo install --git https://github.com/turinga-dev/depwalk`.
 
-The build step calls the [GitHub CLI](https://cli.github.com/) (`gh`), which must be installed and signed in. Queries need nothing but the snapshot.
+The build step calls the [GitHub CLI](https://cli.github.com/) (`gh`), which must be installed and signed in, or Jira when the tasks are there. Queries need nothing but the snapshot.
 
 ## Configure
 
@@ -103,6 +103,7 @@ Put `depwalk.toml` at the root of the project. depwalk looks for it in the worki
 
 ```toml
 [source]
+kind = "github"               # or "jira", see "Tasks from Jira"
 # repo = "owner/name"         # default: the repository of the working directory
 label = "task"                # issues with this label are the task nodes
 
@@ -179,6 +180,20 @@ definition = '^\| (R-\d+) \| \*\*(.+?)\*\*'
 mention = '\bR-\d+\b'
 warn_undefined = true         # false: an id no document defines is not a warning
 ```
+
+### Tasks from Jira
+
+```toml
+[source]
+kind = "jira"
+url = "https://api.atlassian.com/ex/jira/<cloud id>"  # or https://<site>.atlassian.net
+jql = "project = SHOP"        # finished tickets too, so a link to one resolves
+waits_on = ["is blocked by"]  # the default: links as they read on the ticket that waits
+```
+
+Each ticket the search finds is a task named by its key, and each link in `waits_on` is an edge. A ticket is closed when its status is in Jira's "Done" category. The assignee's first name is the owner, unless the description has an owner field. The other `[task]` fields and holds are read from the description, as for an issue.
+
+depwalk only reads from Jira. It takes the sign-in from the environment, `DEPWALK_JIRA_EMAIL` and `DEPWALK_JIRA_TOKEN`, and sends it only to Atlassian. Use an [API token with scopes](https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/) that has `read:jira-work` alone; such a token needs the `api.atlassian.com` address. The request goes through `curl`, which Windows, macOS and most Linux systems already have.
 
 If the tasks cannot be re-read, for example offline, a query answers from the last build and says so; the footer shows its age.
 
