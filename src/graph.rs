@@ -13,6 +13,9 @@ use std::path::Path;
 /// Raised when the snapshot layout changes, so an old file is rebuilt instead of misread.
 pub const SNAPSHOT_VERSION: u32 = 5;
 
+/// The source of a graph whose tasks could not be read.
+pub const NOT_READ: &str = "not read";
+
 pub const GO_PACKAGE: &str = "go package";
 pub const DART_PACKAGE: &str = "dart package";
 pub const DART_FILE: &str = "dart file";
@@ -124,6 +127,22 @@ pub struct Snapshot {
     pub tasks: TaskStage,
     #[serde(default)]
     pub code: Option<CodeStage>,
+}
+
+impl TaskStage {
+    /// Stands in when the tasks could not be read and the question is about code.
+    pub fn not_read(now: u64) -> TaskStage {
+        TaskStage {
+            built_at: now,
+            source: NOT_READ.to_string(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            aliases: BTreeMap::new(),
+            warnings: Vec::new(),
+            touches: Vec::new(),
+            cites: Vec::new(),
+        }
+    }
 }
 
 impl Snapshot {
