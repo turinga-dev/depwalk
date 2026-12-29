@@ -1,19 +1,23 @@
 //! Turns source files into code nodes and import edges, at package and file level.
 //!
 //! An import is written in the source or it is not, so every edge here is exact. The readers
-//! look only at the import section at the top of a file and never run a compiler.
+//! never run a compiler, and most look only at the import section at the top of a file.
 //!
 //! - Go: a directory with `.go` files is a package node. An import of a path inside the
 //!   module (from `go.mod`) is an edge between packages.
 //! - Dart: a directory with `pubspec.yaml` is a package node and each `.dart` file beneath it
 //!   is a file node. An `import`, `export` or `part` of a file in the checkout is an edge
 //!   between files.
+//! - TypeScript: a directory with `package.json` is a package node and each script beneath it
+//!   is a file node. An import of a file in the checkout is an edge to that file, and to the
+//!   files whose names it passes on. See [`crate::typescript`].
 
 use crate::config::{Cite, Code, Config, Language, Sql};
 use crate::graph::{
     clean_path, CodeStage, Kind, Node, DART_FILE, DART_PACKAGE, DOCUMENT, FUNCTION, GO_PACKAGE,
-    PROTO_FILE, SQL_QUERY_FILE, TABLE,
+    PROTO_FILE, SQL_QUERY_FILE, TABLE, TS_FILE, TS_PACKAGE,
 };
+use crate::typescript::{self, Files, Modules, Outline, Target};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -30,7 +34,7 @@ struct Source {
     modified: u128,
 }
 
-fn join(dir: &str, name: &str) -> String {
+pub(crate) fn join(dir: &str, name: &str) -> String {
     if dir == "." {
         name.to_string()
     } else {
@@ -38,7 +42,7 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
-fn parent(path: &str) -> &str {
+pub(crate) fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or(".", |(dir, _)| dir)
 }
 
@@ -87,6 +91,7 @@ fn wanted(language: Language, name: &str) -> bool {
     match language {
         Language::Go => name.ends_with(".go") || name == "go.mod",
         Language::Dart => name.ends_with(".dart") || name == "pubspec.yaml",
+        Language::Typescript => typescript::is_script(name) || typescript::is_manifest(name),
         Language::Proto => name.ends_with(".proto"),
         Language::Sql => name.ends_with(".sql"),
         Language::Markdown => name.ends_with(".md"),
@@ -291,6 +296,7 @@ pub fn scan(config: &Config, root: &Path) -> Result<Option<CodeStage>, String> {
         match entry.language {
             Language::Go => scan_go(entry, sources, &headers, &mut found)?,
             Language::Dart => scan_dart(sources, &headers, &mut found)?,
+            Language::Typescript => scan_typescript(sources, &headers, &mut found)?,
             Language::Proto => scan_proto(entry, sources, &mut found)?,
             Language::Sql => sql.extend(sources.iter().map(|s| (s.path.as_str(), s))),
             Language::Markdown => {}
@@ -466,6 +472,57 @@ fn scan_dart(sources: &[Source], headers: &Headers, found: &mut Found) -> Result
     Ok(())
 }
 
+/// Each script is a node. An `export … from` makes no edge of its own: passing a name on is
+/// not using it, and whoever imports the name gets an edge to the file it comes from.
+fn scan_typescript(sources: &[Source], headers: &Headers, found: &mut Found) -> Result<(), String> {
+    let mut modules = Modules::default();
+    let mut outlines: BTreeMap<String, Outline> = BTreeMap::new();
+    for source in sources {
+        let text = read(source)?;
+        if !typescript::is_script(&source.path) {
+            if let Err(reason) = modules.add_manifest(&source.path, &text) {
+                found.missing.push(reason);
+            }
+            continue;
+        }
+        modules.add_file(&source.path);
+        found.node(&source.path, Kind::File, TS_FILE);
+        found.note(headers, &source.path, &source.path, &text);
+        outlines.insert(source.path.clone(), typescript::outline(&text));
+    }
+    let files = Files {
+        outlines: &outlines,
+        modules: &modules,
+    };
+    for (path, outline) in &outlines {
+        if let Some(package) = modules.package_of(path) {
+            found.node(&package, Kind::Package, TS_PACKAGE);
+        }
+        for (written, names) in &outline.imports {
+            match modules.target(path, written) {
+                Target::File(target) => {
+                    for behind in files.behind(&target, names) {
+                        found.import(path, &behind);
+                    }
+                }
+                Target::Missing => found.missing.push(format!(
+                    "{path}: names {written}, which is not in the checkout"
+                )),
+                Target::Outside => {}
+            }
+        }
+        let passed = outline.passed.iter().map(|(_, written, _)| written);
+        for written in passed.chain(&outline.stars).collect::<BTreeSet<_>>() {
+            if modules.target(path, written) == Target::Missing {
+                found.missing.push(format!(
+                    "{path}: names {written}, which is not in the checkout"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Each `.proto` file is a node that carries its service and call names. An import is
 /// written from the entry's path, the root the compiler is given.
 fn scan_proto(entry: &Code, sources: &[Source], found: &mut Found) -> Result<(), String> {
@@ -541,7 +598,7 @@ pub fn proto_outline(source: &str) -> ProtoOutline {
 }
 
 /// A relative URI from a directory, with `.` and `..` worked out. `None` if it leaves the root.
-fn resolve(dir: &str, uri: &str) -> Option<String> {
+pub(crate) fn resolve(dir: &str, uri: &str) -> Option<String> {
     let mut parts: Vec<&str> = if dir == "." {
         Vec::new()
     } else {

@@ -4,6 +4,7 @@
 //! when an issue changes on GitHub, the code stage when a file changes in the checkout.
 //! Each is rebuilt alone, and [`Graph::new`] joins them.
 
+use crate::typescript::is_script;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -15,6 +16,8 @@ pub const SNAPSHOT_VERSION: u32 = 4;
 pub const GO_PACKAGE: &str = "go package";
 pub const DART_PACKAGE: &str = "dart package";
 pub const DART_FILE: &str = "dart file";
+pub const TS_PACKAGE: &str = "typescript package";
+pub const TS_FILE: &str = "typescript file";
 pub const PROTO_FILE: &str = "proto file";
 pub const SQL_QUERY_FILE: &str = "sql query file";
 pub const TABLE: &str = "table";
@@ -301,9 +304,10 @@ impl Graph {
         found
     }
 
-    /// The package a Go or Dart path sits in. A Go package holds only the `.go` files
+    /// The package a Go, Dart or TypeScript path sits in. A Go package holds only the `.go` files
     /// directly in its directory; a Dart package holds everything beneath it that is a
-    /// `.dart` file or a directory. Any other path sits in no package.
+    /// `.dart` file or a directory, and a TypeScript package its code in the same way. Any
+    /// other path sits in no package.
     fn package_holding(&self, path: &str) -> Option<usize> {
         let mut parents = path.rmatch_indices('/').map(|(at, _)| &path[..at]);
         let direct = parents.next()?;
@@ -317,22 +321,27 @@ impl Graph {
         if name.ends_with(".go") {
             return is(direct, GO_PACKAGE);
         }
-        if name.ends_with(".dart") || !name.contains('.') {
-            return is(direct, DART_PACKAGE)
-                .or_else(|| parents.find_map(|dir| is(dir, DART_PACKAGE)))
-                .or_else(|| is(".", DART_PACKAGE).filter(|_| name.ends_with(".dart")));
+        let script = is_script(name);
+        if script || name.ends_with(".dart") || !name.contains('.') {
+            let holds = |dir: &str| {
+                let dart = is(dir, DART_PACKAGE).filter(|_| !script);
+                dart.or_else(|| is(dir, TS_PACKAGE).filter(|_| !name.ends_with(".dart")))
+            };
+            return holds(direct)
+                .or_else(|| parents.find_map(holds))
+                .or_else(|| holds(".").filter(|_| name.contains('.')));
         }
         None
     }
 
     /// What a code node is counted under in an answer, and whether that is a single node: a
-    /// Go package is itself, a Dart file its package, and any other file its directory.
+    /// Go package is itself, a Dart or TypeScript file its package, and any other file its directory.
     pub fn group_of(&self, node: usize) -> (String, bool) {
         let n = &self.nodes[node];
         if n.kind != Kind::File {
             return (n.id.clone(), n.title == GO_PACKAGE);
         }
-        let holding = Some(&n.title).filter(|t| *t == DART_FILE);
+        let holding = Some(&n.title).filter(|t| *t == DART_FILE || *t == TS_FILE);
         let package = holding.and_then(|_| self.package_holding(&n.id));
         let directory = || {
             n.id.rsplit_once('/')

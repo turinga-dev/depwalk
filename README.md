@@ -2,7 +2,7 @@
 
 Walk a project's dependency graph and ask what blocks what in one call.
 
-**Status: early.** Level one, the task graph, works, and so does the first part of level two: Go and Dart imports at package and file level, proto files with the code generated from them, database tables and functions with the queries that use them, and the requirements and screens that code and tasks mention. depwalk is being built for one project first and will be opened up for wider use once it has proved itself there. Commands, the config file and the snapshot format may still change.
+**Status: early.** Level one, the task graph, works, and so does the first part of level two: Go, Dart and TypeScript imports at package and file level, proto files with the code generated from them, database tables and functions with the queries that use them, and the requirements and screens that code and tasks mention. depwalk is being built for one project first and will be opened up for wider use once it has proved itself there. Commands, the config file and the snapshot format may still change.
 
 ## What it does
 
@@ -51,13 +51,16 @@ graph: 120 tasks (64 open), 9 external, built 2 min ago, 540 code nodes
 
 ## Code
 
-With a `[[code]]` entry in `depwalk.toml`, depwalk also reads source files. It works at package and file level: an import is written in the source or it is not, so every edge is exact. It reads only the import section at the top of each file and runs no compiler.
+With a `[[code]]` entry in `depwalk.toml`, depwalk also reads source files. It works at package and file level: an import is written in the source or it is not, so every edge is exact. It runs no compiler, and for Go and Dart it reads only the import section at the top of each file.
 
 | Language | Nodes | Edges |
 |---|---|---|
 | Go | Each directory with `.go` files is a package. | An import of a path inside the module named in `go.mod`. |
 | Dart | Each directory with `pubspec.yaml` is a package; each `.dart` file under it is a file. | An `import`, `export` or `part` of a file in the checkout, by relative path or `package:` name, with every branch of a conditional import. |
+| TypeScript | Each directory with `package.json` is a package; each TypeScript or JavaScript file under it is a file. | An `import`, `import()` or `require()` of a file in the checkout: by relative path, by the name of a package in the checkout and its `exports`, or by the `paths` and `baseUrl` of `tsconfig.json`. |
 | Proto | Each `.proto` file is a file that carries the names of its services and calls. | An `import` of another proto file under the entry's path. |
+
+**Index files.** In TypeScript, one file often passes on the names of many others. A name imported from it is followed through `export … from` to the file that declares it, so a change to one of those files reaches only the code that takes something from it, unless the index file uses it itself. When a name cannot be followed, or everything is imported at once, the import counts for every file it may come from: an answer may then hold a file too many, never one too few. The file that only passes a name on is not listed itself, because it does not use it. An import whose path is worked out as the code runs, such as `import(path)` or `import.meta.glob`, is not read.
 
 **Generated code.** A generated file names its source in a header comment, such as `// source: shop/v1/orders.proto`. With the header patterns in `[generated]`, that line becomes an edge from the generated file (for Go, from its package) to the source. A change to a proto file then reaches the code generated from it and everything that imports that code. Go is counted by package and Dart by file, so the Go side is the coarser one: a package that holds the code of several proto files depends on all of them.
 
@@ -133,13 +136,17 @@ max_age_minutes = 15          # a query re-reads the tasks when they are older t
 
 # One entry per body of code. There is none by default, and the graph then holds tasks only.
 [[code]]
-language = "go"               # "go" or "dart"
+language = "go"               # "go", "dart", "typescript" or "proto"
 path = "backend"              # Go: the directory holding go.mod. Default: "."
 exclude = ["build", "node_modules"]  # directory names not read; dot-directories never are
 
 [[code]]
 language = "dart"
 path = "."                    # Dart: a directory above every pubspec.yaml to read
+
+[[code]]
+language = "typescript"
+path = "."                    # TypeScript: a directory above every package.json to read
 
 [[code]]
 language = "proto"
